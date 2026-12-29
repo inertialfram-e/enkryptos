@@ -5,7 +5,7 @@ use enkryptos_core::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -101,6 +101,47 @@ pub struct VaultStats {
     pub sent_message_count: usize,
     pub received_reply_count: usize,
     pub request_counts_by_status: BTreeMap<String, usize>,
+}
+
+/// Policy controlling SLA overdue transitions, non-compliance escalation, and re-check cycles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenancePolicy {
+    /// Maximum total send attempts (initial + follow-ups) before escalating overdue -> non_compliant.
+    pub max_attempts: u32,
+    /// Follow-up SLA window (days) used when re-sending an overdue request.
+    pub follow_up_interval_days: Option<u16>,
+    /// Automatically move `recheck_due` requests back to `queued` for re-dispatch.
+    pub auto_requeue_rechecks: bool,
+}
+
+impl Default for MaintenancePolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            follow_up_interval_days: Some(15),
+            auto_requeue_rechecks: true,
+        }
+    }
+}
+
+/// Summary of state transitions performed during one lifecycle maintenance pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MaintenanceReport {
+    pub marked_overdue: Vec<String>,
+    pub marked_non_compliant: Vec<String>,
+    pub marked_recheck_due: Vec<String>,
+    pub requeued_from_recheck: Vec<String>,
+    pub due_followups: usize,
+    pub due_queued: usize,
+}
+
+impl MaintenanceReport {
+    pub fn total_changes(&self) -> usize {
+        self.marked_overdue.len()
+            + self.marked_non_compliant.len()
+            + self.marked_recheck_due.len()
+            + self.requeued_from_recheck.len()
+    }
 }
 
 /// Encrypted local SQLCipher vault storing family PII, Gmail credentials, brokers, and requests.
@@ -648,6 +689,35 @@ impl Vault {
         rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
     }
 
+    fn compute_next_action_for_status(
+        conn: &Connection,
+        broker_id: &str,
+        status: RequestStatus,
+        existing: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        match status {
+            RequestStatus::Removed | RequestStatus::NoRecord => {
+                let recheck_days: u16 = conn
+                    .query_row(
+                        "SELECT payload_json FROM brokers WHERE id = ?1",
+                        params![broker_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|j| serde_json::from_str::<Broker>(&j).ok())
+                    .map(|b| b.recheck_days)
+                    .unwrap_or(180);
+                Some(now + chrono::Duration::days(i64::from(recheck_days)))
+            }
+            RequestStatus::RecheckDue | RequestStatus::Queued => Some(now),
+            RequestStatus::NonCompliant
+            | RequestStatus::JurisdictionRestricted
+            | RequestStatus::Bounced => None,
+            _ => existing,
+        }
+    }
+
     pub fn transition_request_by_ref(
         &self,
         reference_code: &str,
@@ -668,6 +738,15 @@ impl Vault {
 
         let prev = req.status;
         req.transition(next, note)?;
+        if prev != next {
+            req.next_action_at = Self::compute_next_action_for_status(
+                &self.conn,
+                &req.broker_id,
+                req.status,
+                req.next_action_at,
+                req.updated_at,
+            );
+        }
 
         self.conn.execute(
             "UPDATE removal_requests
@@ -1061,12 +1140,20 @@ impl Vault {
                             .transition(next_status, Some(reply.summary.clone()))
                             .is_ok()
                     {
+                        req.next_action_at = Self::compute_next_action_for_status(
+                            &tx,
+                            &req.broker_id,
+                            req.status,
+                            req.next_action_at,
+                            req.updated_at,
+                        );
                         tx.execute(
                             "UPDATE removal_requests
-                             SET status = ?1, notes = ?2, updated_at = ?3
-                             WHERE id = ?4",
+                             SET status = ?1, next_action_at = ?2, notes = ?3, updated_at = ?4
+                             WHERE id = ?5",
                             params![
                                 req.status.to_string(),
+                                req.next_action_at.map(|d| d.to_rfc3339()),
                                 req.notes,
                                 req.updated_at.to_rfc3339(),
                                 req.id.to_string(),
@@ -1093,6 +1180,197 @@ impl Vault {
 
         tx.commit()?;
         Ok(transitioned)
+    }
+
+    /// Atomically enforce SLA deadlines, non-compliance escalation, and 90/180-day re-check cycles.
+    pub fn run_lifecycle_maintenance(
+        &mut self,
+        now: DateTime<Utc>,
+        policy: &MaintenancePolicy,
+    ) -> Result<MaintenanceReport, VaultError> {
+        let tx = self.conn.transaction()?;
+
+        let mut brokers: HashMap<String, Broker> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT payload_json FROM brokers")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let b: Broker = serde_json::from_str(&row?)?;
+                brokers.insert(b.id.clone(), b);
+            }
+        }
+
+        let requests: Vec<RemovalRequest> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                        last_sent_at, next_action_at, notes, created_at, updated_at
+                 FROM removal_requests ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_request)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut report = MaintenanceReport::default();
+
+        let persist = |tx: &rusqlite::Transaction<'_>,
+                       req: &RemovalRequest,
+                       event_type: &str,
+                       detail: &str|
+         -> Result<(), VaultError> {
+            tx.execute(
+                "UPDATE removal_requests
+                 SET status = ?1, next_action_at = ?2, notes = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![
+                    req.status.to_string(),
+                    req.next_action_at.map(|d| d.to_rfc3339()),
+                    req.notes,
+                    req.updated_at.to_rfc3339(),
+                    req.id.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_events (event_type, entity_id, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![event_type, &req.reference_code, detail, now.to_rfc3339()],
+            )?;
+            Ok(())
+        };
+
+        for mut req in requests {
+            let broker = brokers.get(&req.broker_id);
+            let sla_days = broker.map(|b| b.expected_sla_days).unwrap_or(30);
+            let recheck_days = broker.map(|b| b.recheck_days).unwrap_or(180);
+
+            match req.status {
+                RequestStatus::Sent
+                | RequestStatus::VerificationNeeded
+                | RequestStatus::InProgress => {
+                    let deadline = req.next_action_at.unwrap_or_else(|| {
+                        req.last_sent_at.unwrap_or(req.updated_at)
+                            + chrono::Duration::days(i64::from(sla_days))
+                    });
+                    if now >= deadline {
+                        let prev = req.status;
+                        req.transition(
+                            RequestStatus::Overdue,
+                            Some("SLA elapsed without confirmation".into()),
+                        )?;
+                        req.next_action_at = Some(now);
+                        req.updated_at = now;
+                        persist(
+                            &tx,
+                            &req,
+                            "lifecycle_overdue",
+                            &format!("{prev} -> overdue (broker={})", req.broker_id),
+                        )?;
+                        report.marked_overdue.push(req.reference_code.clone());
+
+                        if req.attempt_count >= policy.max_attempts {
+                            req.transition(
+                                RequestStatus::NonCompliant,
+                                Some("Exceeded maximum follow-up attempts without compliance".into()),
+                            )?;
+                            req.next_action_at = None;
+                            req.updated_at = now;
+                            persist(
+                                &tx,
+                                &req,
+                                "lifecycle_non_compliant",
+                                &format!(
+                                    "overdue -> non_compliant (broker={}, attempts={})",
+                                    req.broker_id, req.attempt_count
+                                ),
+                            )?;
+                            report.marked_non_compliant.push(req.reference_code.clone());
+                        }
+                    }
+                }
+                RequestStatus::Overdue => {
+                    if req.attempt_count >= policy.max_attempts {
+                        req.transition(
+                            RequestStatus::NonCompliant,
+                            Some("Exceeded maximum follow-up attempts without compliance".into()),
+                        )?;
+                        req.next_action_at = None;
+                        req.updated_at = now;
+                        persist(
+                            &tx,
+                            &req,
+                            "lifecycle_non_compliant",
+                            &format!(
+                                "overdue -> non_compliant (broker={}, attempts={})",
+                                req.broker_id, req.attempt_count
+                            ),
+                        )?;
+                        report.marked_non_compliant.push(req.reference_code.clone());
+                    }
+                }
+                RequestStatus::Removed | RequestStatus::NoRecord => {
+                    let recheck_at = match req.next_action_at {
+                        Some(ts) if ts > req.updated_at => ts,
+                        _ => req.updated_at + chrono::Duration::days(i64::from(recheck_days)),
+                    };
+                    if now >= recheck_at {
+                        let prev = req.status;
+                        req.transition(
+                            RequestStatus::RecheckDue,
+                            Some("Periodic re-check window reached".into()),
+                        )?;
+                        req.next_action_at = Some(now);
+                        req.updated_at = now;
+                        persist(
+                            &tx,
+                            &req,
+                            "lifecycle_recheck_due",
+                            &format!("{prev} -> recheck_due (broker={})", req.broker_id),
+                        )?;
+                        report.marked_recheck_due.push(req.reference_code.clone());
+
+                        if policy.auto_requeue_rechecks {
+                            req.transition(
+                                RequestStatus::Queued,
+                                Some("Auto-requeued for periodic re-check".into()),
+                            )?;
+                            req.next_action_at = Some(now);
+                            req.updated_at = now;
+                            persist(
+                                &tx,
+                                &req,
+                                "lifecycle_requeued",
+                                &format!("recheck_due -> queued (broker={})", req.broker_id),
+                            )?;
+                            report.requeued_from_recheck.push(req.reference_code.clone());
+                        }
+                    }
+                }
+                RequestStatus::RecheckDue if policy.auto_requeue_rechecks => {
+                    req.transition(
+                        RequestStatus::Queued,
+                        Some("Auto-requeued for periodic re-check".into()),
+                    )?;
+                    req.next_action_at = Some(now);
+                    req.updated_at = now;
+                    persist(
+                        &tx,
+                        &req,
+                        "lifecycle_requeued",
+                        &format!("recheck_due -> queued (broker={})", req.broker_id),
+                    )?;
+                    report.requeued_from_recheck.push(req.reference_code.clone());
+                }
+                _ => {}
+            }
+
+            if req.status == RequestStatus::Overdue && req.attempt_count < policy.max_attempts {
+                report.due_followups += 1;
+            } else if req.status == RequestStatus::Queued {
+                report.due_queued += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(report)
     }
 
     pub fn list_received_replies(
@@ -1665,5 +1943,153 @@ mod tests {
             .filter(|e| e.event_type == "reply_auto_transition")
             .count();
         assert_eq!(audit_after_second, 1);
+    }
+
+    #[test]
+    fn lifecycle_maintenance_enforces_overdue_non_compliant_and_rechecks() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vault.db");
+        let mut vault = Vault::init(&db_path, "test-pass").unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Eve NY".into(),
+            aliases: vec![],
+            emails: vec!["eve@gmail.com".into()],
+            phones: vec![],
+            addresses: vec![],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        let broker_a = Broker {
+            id: "alpha".into(),
+            name: "Alpha Broker".into(),
+            domain: "alpha.example".into(),
+            tier: Tier::Tier2RegisteredMinimal,
+            category: BrokerCategory::MarketingAggregator,
+            channels: vec![BrokerChannel::Email {
+                address: "privacy@alpha.example".into(),
+            }],
+            required_fields: RequiredFields {
+                initial: vec![PiiField::FullName, PiiField::Email],
+                verification: vec![],
+            },
+            verification_methods: vec![],
+            honors_non_statutory_us: true,
+            expected_sla_days: 15,
+            recheck_days: 90,
+            sources: vec!["test".into()],
+            notes: None,
+        };
+        let mut broker_b = broker_a.clone();
+        broker_b.id = "beta".into();
+        broker_b.name = "Beta Broker".into();
+        broker_b.domain = "beta.example".into();
+        vault.upsert_brokers(&[broker_a, broker_b]).unwrap();
+        vault
+            .queue_requests_for_tier(profile.id, Tier::Tier2RegisteredMinimal)
+            .unwrap();
+
+        let reqs = vault.list_requests(Some(profile.id), None).unwrap();
+        let ref_a = reqs
+            .iter()
+            .find(|r| r.broker_id == "alpha")
+            .unwrap()
+            .reference_code
+            .clone();
+        let ref_b = reqs
+            .iter()
+            .find(|r| r.broker_id == "beta")
+            .unwrap()
+            .reference_code
+            .clone();
+
+        // Alpha: sent with 1 attempt; becomes overdue after SLA, then non_compliant after max attempts.
+        vault
+            .transition_request_by_ref(&ref_a, RequestStatus::Sent, None)
+            .unwrap();
+        // Beta: sent then confirmed removed; next_action_at set to +90 days.
+        vault
+            .transition_request_by_ref(&ref_b, RequestStatus::Sent, None)
+            .unwrap();
+        let removed_b = vault
+            .transition_request_by_ref(&ref_b, RequestStatus::Removed, None)
+            .unwrap();
+        assert!(removed_b.next_action_at.is_some());
+
+        let policy_no_requeue = MaintenancePolicy {
+            max_attempts: 2,
+            follow_up_interval_days: Some(15),
+            auto_requeue_rechecks: false,
+        };
+
+        // At +20 days: Alpha is overdue (attempt 1 < 2); Beta is still within 90-day recheck window.
+        let t20 = Utc::now() + chrono::Duration::days(20);
+        let r1 = vault
+            .run_lifecycle_maintenance(t20, &policy_no_requeue)
+            .unwrap();
+        assert_eq!(r1.marked_overdue, vec![ref_a.clone()]);
+        assert!(r1.marked_non_compliant.is_empty());
+        assert!(r1.marked_recheck_due.is_empty());
+        assert_eq!(r1.due_followups, 1);
+
+        // Send a second attempt on Alpha (attempt_count = 2), then advance past SLA again -> NonCompliant.
+        vault
+            .transition_request_by_ref(&ref_a, RequestStatus::Sent, Some("follow-up".into()))
+            .unwrap();
+        let t40 = Utc::now() + chrono::Duration::days(40);
+        let r2 = vault
+            .run_lifecycle_maintenance(t40, &policy_no_requeue)
+            .unwrap();
+        assert_eq!(r2.marked_overdue, vec![ref_a.clone()]);
+        assert_eq!(r2.marked_non_compliant, vec![ref_a.clone()]);
+        assert_eq!(
+            vault
+                .find_request_by_reference(&ref_a)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequestStatus::NonCompliant
+        );
+
+        // At +95 days with auto_requeue_rechecks = false: Beta enters RecheckDue and stays there.
+        let t95 = Utc::now() + chrono::Duration::days(95);
+        let r3 = vault
+            .run_lifecycle_maintenance(t95, &policy_no_requeue)
+            .unwrap();
+        assert_eq!(r3.marked_recheck_due, vec![ref_b.clone()]);
+        assert!(r3.requeued_from_recheck.is_empty());
+        assert_eq!(
+            vault
+                .find_request_by_reference(&ref_b)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequestStatus::RecheckDue
+        );
+
+        // Running again with auto_requeue_rechecks = true moves Beta from RecheckDue -> Queued.
+        let policy_requeue = MaintenancePolicy {
+            auto_requeue_rechecks: true,
+            ..policy_no_requeue
+        };
+        let r4 = vault
+            .run_lifecycle_maintenance(t95, &policy_requeue)
+            .unwrap();
+        assert_eq!(r4.requeued_from_recheck, vec![ref_b.clone()]);
+        assert_eq!(r4.due_queued, 1);
+        assert_eq!(
+            vault
+                .find_request_by_reference(&ref_b)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequestStatus::Queued
+        );
     }
 }

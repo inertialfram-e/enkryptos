@@ -124,6 +124,7 @@ async fn web_dashboard_end_to_end_security_and_workflows() {
         session_timeout_secs: 1800,
         secure_cookies: false,
         llm_config: None,
+        scheduler: None,
     };
     let app = build_router(AppState::new(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
