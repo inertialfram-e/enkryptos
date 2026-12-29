@@ -1,0 +1,17 @@
+[package]
+name = "enkryptos-templates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+description = "Jurisdiction-aware, PII-minimizing email template engine (MiniJinja) for Enkryptos"
+
+[dependencies]
+chrono.workspace = true
+enkryptos-core.workspace = true
+minijinja.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

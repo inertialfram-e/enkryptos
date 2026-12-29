@@ -2,17 +2,17 @@
 
 A **local-first, self-hosted, family-ready data-broker removal tool** written in Rust — built to own your personal privacy pipeline without paying recurring SaaS subscriptions or handing family PII to a third-party vendor.
 
-> **Status:** Milestone 1 (Encrypted Vault, Multi-Profile Family Support, Declarative Broker Registry + CA CPPA CSV Importer, Request State Machine, Pluggable Rule + LLM Classifier Seam, and CLI).
+> **Status:** Milestone 2 (Encrypted Vault, Family Profiles, Declarative Broker Registry + CA CPPA CSV Importer, MiniJinja Jurisdiction Templates with PII Minimization, Rate-Limited Gmail SMTP Dispatcher with Dry-Run Preview & Encrypted `.eml` Archival, and CLI).
 
 ---
 
 ## Why Enkryptōs?
 
-- **Zero third-party PII custody:** Family names, previous addresses, phone numbers, emails, and Gmail App Passwords live in a single **SQLCipher (AES-256)** encrypted SQLite database derived from your master passphrase via **Argon2id**, with sensitive fields wiped from RAM via `zeroize`.
-- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies, designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit included in [`deploy/enkryptos.service`](deploy/enkryptos.service)).
+- **Zero third-party PII custody:** Family names, previous addresses, phone numbers, emails, Gmail App Passwords, and archived `.eml` receipts live in a single **SQLCipher (AES-256)** encrypted SQLite database derived from your master passphrase via **Argon2id**, with sensitive fields wiped from RAM via `zeroize`.
+- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies (`rustls` + bundled SQLCipher), designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit included in [`deploy/enkryptos.service`](deploy/enkryptos.service)).
 - **Honest Jurisdiction Strategy (including New York):** Never falsifies state/EU residency. Uses polite universal US deletion/opt-out requests for states without a comprehensive adult statute (such as New York), automatically supports the **New York Child Data Protection Act (GBL Art. 39-FF)** for family members under 18, and tracks `jurisdiction_restricted` brokers cleanly so you can re-enable them if state law changes.
 - **Tiered PII Minimization:** Avoids leaking full street addresses and phone numbers to hundreds of brokers that may not have your data. Starts with high-visibility Tier 1 people-search sites and minimal-PII Tier 2 requests.
-- **Gmail-First Multi-Account Support:** Supports a dedicated Gmail per family member or a shared family privacy Gmail with plus-addressing and conservative daily sending limits (15–20/day).
+- **Gmail-First Multi-Account Support:** Supports a dedicated Gmail per family member or a shared family privacy Gmail with plus-addressing (`Reply-To: user+enk-broker@gmail.com`) and conservative daily sending limits (15–20/day).
 - **Pluggable LLM Architecture:** Deterministic offline rule-based reply classification by default, with a `ReplyClassifier` trait and `PiiRedactor` built in so a local LLM (e.g., Ollama on Proxmox) can classify ambiguous broker replies without exposing raw PII.
 
 ---
@@ -28,8 +28,10 @@ enkryptos/
 │   └── enkryptos.service         # Hardened systemd unit for Proxmox LXC
 └── crates/
     ├── enkryptos-core/           # Domain models, state machine, ReplyClassifier & PII redactor
-    ├── enkryptos-vault/          # SQLCipher encrypted SQLite vault + Argon2id KDF
+    ├── enkryptos-vault/          # SQLCipher encrypted SQLite vault + Argon2id KDF + EML archive
     ├── enkryptos-registry/       # YAML loader, validator, CA CPPA CSV importer
+    ├── enkryptos-templates/      # MiniJinja jurisdiction templates + strict PII minimization
+    ├── enkryptos-mail/           # Rate-limited Gmail SMTP dispatcher + dry-run previewer
     └── enkryptos-cli/            # Single binary CLI (`enkryptos`)
 ```
 
@@ -62,8 +64,17 @@ cargo run -p enkryptos-cli -- mailbox add-gmail \
   --email "jane.privacy@gmail.com" \
   --daily-limit 20
 
-# Queue Tier 1 & Tier 2 requests for a profile
-cargo run -p enkryptos-cli -- request queue --vault ./vault/enkryptos.db --tier 1
+# Queue Tier 2 minimal-PII email requests for your profile
+cargo run -p enkryptos-cli -- request queue --vault ./vault/enkryptos.db --tier 2
+
+# Safe dry-run preview (inspect every recipient, Reply-To, and disclosed PII field before sending!)
+cargo run -p enkryptos-cli -- dispatch --vault ./vault/enkryptos.db --print-body
+
+# Send live via Gmail SMTP (respects 24h daily cap & archives encrypted .eml receipts)
+cargo run -p enkryptos-cli -- dispatch --vault ./vault/enkryptos.db --live --limit 10
+
+# Inspect archived sent .eml receipts from the encrypted vault
+cargo run -p enkryptos-cli -- message list --vault ./vault/enkryptos.db
 
 # View high-impact US federal opt-out checklist
 cargo run -p enkryptos-cli -- checklist
@@ -74,7 +85,7 @@ cargo run -p enkryptos-cli -- checklist
 ## Roadmap
 
 - [x] **Milestone 1:** Encrypted SQLCipher vault, family profiles, Gmail mailbox config, YAML broker registry + CA CPPA CSV importer, request state machine, `ReplyClassifier` + PII redactor, CLI, Proxmox LXC systemd unit.
-- [ ] **Milestone 2:** `enkryptos-templates` (MiniJinja templates) + `enkryptos-mail` rate-limited Gmail SMTP dispatcher with dry-run preview & `.eml` archiving.
+- [x] **Milestone 2:** `enkryptos-templates` (MiniJinja templates with strict PII minimization) + `enkryptos-mail` rate-limited Gmail SMTP dispatcher (`rustls`), dry-run preview mode, and encrypted `.eml` archival in SQLCipher.
 - [ ] **Milestone 3:** Gmail IMAP reply poller + `enkryptos-llm` optional OpenAI-compatible/Ollama fallback classifier.
 - [ ] **Milestone 4:** Embedded Axum + HTMX web dashboard for family LAN / Tailscale use & guided Tier 1 web-form queue.
 - [ ] **Milestone 5:** Background daemon scheduler (follow-ups & 90/180-day re-checks), Proxmox LXC install script, and GitHub Actions CI.
