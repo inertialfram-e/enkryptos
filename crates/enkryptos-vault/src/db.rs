@@ -42,11 +42,29 @@ pub struct AuditEvent {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SentMessage {
+    pub id: Uuid,
+    pub request_id: Uuid,
+    pub profile_id: Uuid,
+    pub broker_id: String,
+    pub mailbox_id: Uuid,
+    pub message_id: String,
+    pub recipient_email: String,
+    pub subject: String,
+    pub template_key: String,
+    pub disclosure_stage: String,
+    /// Full RFC 5322 `.eml` bytes stored encrypted inside SQLCipher for auditability.
+    pub raw_eml: String,
+    pub sent_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultStats {
     pub profile_count: usize,
     pub mailbox_count: usize,
     pub broker_count: usize,
+    pub sent_message_count: usize,
     pub request_counts_by_status: BTreeMap<String, usize>,
 }
 
@@ -113,10 +131,33 @@ CREATE TABLE IF NOT EXISTS audit_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sent_messages (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    broker_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    recipient_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    template_key TEXT NOT NULL,
+    disclosure_stage TEXT NOT NULL,
+    raw_eml TEXT NOT NULL,
+    sent_at TEXT NOT NULL,
+    FOREIGN KEY(request_id) REFERENCES removal_requests(id) ON DELETE CASCADE,
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+    FOREIGN KEY(broker_id) REFERENCES brokers(id) ON DELETE CASCADE,
+    FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_requests_profile_status
     ON removal_requests(profile_id, status);
 CREATE INDEX IF NOT EXISTS idx_requests_reference
     ON removal_requests(reference_code);
+CREATE INDEX IF NOT EXISTS idx_sent_messages_mailbox_time
+    ON sent_messages(mailbox_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_sent_messages_request
+    ON sent_messages(request_id);
 "#;
 
 impl Vault {
@@ -138,7 +179,7 @@ impl Vault {
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '2')",
             [],
         )?;
 
@@ -165,13 +206,23 @@ impl Vault {
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
 
         // Probe encrypted schema so a bad passphrase fails immediately with InvalidPassphrase.
-        let check: Result<String, _> = conn.query_row(
+        let version: Result<String, _> = conn.query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
             [],
             |row| row.get(0),
         );
-        match check {
-            Ok(_) => Ok(Self { conn }),
+        match version {
+            Ok(ver) => {
+                if ver != "2" {
+                    // Idempotently ensure newer tables & indexes exist when upgrading v1 vaults.
+                    conn.execute_batch(SCHEMA_SQL)?;
+                    conn.execute(
+                        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+                        [],
+                    )?;
+                }
+                Ok(Self { conn })
+            }
             Err(_) => Err(VaultError::InvalidPassphrase),
         }
     }
@@ -279,6 +330,23 @@ impl Vault {
         }
     }
 
+    pub fn assign_profile_mailbox(
+        &self,
+        profile_id: Uuid,
+        mailbox_id: Uuid,
+    ) -> Result<Profile, VaultError> {
+        if self.get_mailbox(mailbox_id)?.is_none() {
+            return Err(VaultError::RecordNotFound(mailbox_id.to_string()));
+        }
+        let mut profile = self
+            .get_profile(profile_id)?
+            .ok_or_else(|| VaultError::RecordNotFound(profile_id.to_string()))?;
+        profile.default_mailbox_id = Some(mailbox_id);
+        profile.updated_at = Utc::now();
+        self.upsert_profile(&profile)?;
+        Ok(profile)
+    }
+
     // --- Gmail / Mailboxes ---
 
     pub fn upsert_mailbox(&self, mailbox: &MailboxConfig) -> Result<(), VaultError> {
@@ -321,7 +389,37 @@ impl Vault {
         Ok(mailboxes)
     }
 
+    pub fn get_mailbox(&self, id: Uuid) -> Result<Option<MailboxConfig>, VaultError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM mailboxes WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
     // --- Brokers ---
+
+    pub fn get_broker(&self, id: &str) -> Result<Option<Broker>, VaultError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM brokers WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
 
     pub fn upsert_brokers(&mut self, brokers: &[Broker]) -> Result<usize, VaultError> {
         let tx = self.conn.transaction()?;
@@ -511,6 +609,158 @@ impl Vault {
         Ok(req)
     }
 
+    /// Transition a request to `Sent`, set `next_action_at` using `sla_days`, and archive the `.eml`.
+    pub fn record_dispatched_email(
+        &mut self,
+        reference_code: &str,
+        sla_days: u16,
+        msg: &SentMessage,
+    ) -> Result<RemovalRequest, VaultError> {
+        let tx = self.conn.transaction()?;
+        let mut req = tx
+            .query_row(
+                "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                        last_sent_at, next_action_at, notes, created_at, updated_at
+                 FROM removal_requests WHERE reference_code = ?1",
+                params![reference_code],
+                Self::row_to_request,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::RecordNotFound(reference_code.to_string()))?;
+
+        let prev = req.status;
+        req.transition(
+            RequestStatus::Sent,
+            Some(format!("Dispatched to {}", msg.recipient_email)),
+        )?;
+        req.next_action_at = Some(msg.sent_at + chrono::Duration::days(i64::from(sla_days)));
+
+        tx.execute(
+            "UPDATE removal_requests
+             SET status = ?1, attempt_count = ?2, last_sent_at = ?3,
+                 next_action_at = ?4, notes = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                req.status.to_string(),
+                req.attempt_count,
+                req.last_sent_at.map(|d| d.to_rfc3339()),
+                req.next_action_at.map(|d| d.to_rfc3339()),
+                req.notes,
+                req.updated_at.to_rfc3339(),
+                req.id.to_string(),
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO sent_messages
+             (id, request_id, profile_id, broker_id, mailbox_id, message_id, recipient_email,
+              subject, template_key, disclosure_stage, raw_eml, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                msg.id.to_string(),
+                msg.request_id.to_string(),
+                msg.profile_id.to_string(),
+                msg.broker_id,
+                msg.mailbox_id.to_string(),
+                msg.message_id,
+                msg.recipient_email,
+                msg.subject,
+                msg.template_key,
+                msg.disclosure_stage,
+                msg.raw_eml,
+                msg.sent_at.to_rfc3339(),
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO audit_events (event_type, entity_id, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "email_dispatched",
+                &req.reference_code,
+                format!(
+                    "{} -> sent (broker={}, template={}, msg_id={})",
+                    prev, req.broker_id, msg.template_key, msg.message_id
+                ),
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(req)
+    }
+
+    /// Count how many live emails have been dispatched from `mailbox_id` in the last 24 hours.
+    pub fn count_sent_last_24h_for_mailbox(
+        &self,
+        mailbox_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<usize, VaultError> {
+        let cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let count: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM sent_messages WHERE mailbox_id = ?1 AND sent_at >= ?2",
+            params![mailbox_id.to_string(), cutoff],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// List archived sent `.eml` messages, optionally filtered by request reference code.
+    pub fn list_sent_messages(
+        &self,
+        reference_code: Option<&str>,
+    ) -> Result<Vec<SentMessage>, VaultError> {
+        let parse_dt = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        };
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SentMessage> {
+            let id_s: String = row.get(0)?;
+            let req_s: String = row.get(1)?;
+            let prof_s: String = row.get(2)?;
+            let mbox_s: String = row.get(4)?;
+            let sent_s: String = row.get(11)?;
+            Ok(SentMessage {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::nil()),
+                request_id: Uuid::parse_str(&req_s).unwrap_or_else(|_| Uuid::nil()),
+                profile_id: Uuid::parse_str(&prof_s).unwrap_or_else(|_| Uuid::nil()),
+                broker_id: row.get(3)?,
+                mailbox_id: Uuid::parse_str(&mbox_s).unwrap_or_else(|_| Uuid::nil()),
+                message_id: row.get(5)?,
+                recipient_email: row.get(6)?,
+                subject: row.get(7)?,
+                template_key: row.get(8)?,
+                disclosure_stage: row.get(9)?,
+                raw_eml: row.get(10)?,
+                sent_at: parse_dt(&sent_s),
+            })
+        };
+
+        if let Some(ref_code) = reference_code {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.request_id, m.profile_id, m.broker_id, m.mailbox_id,
+                        m.message_id, m.recipient_email, m.subject, m.template_key,
+                        m.disclosure_stage, m.raw_eml, m.sent_at
+                 FROM sent_messages m
+                 JOIN removal_requests r ON r.id = m.request_id
+                 WHERE r.reference_code = ?1
+                 ORDER BY m.sent_at DESC",
+            )?;
+            let rows = stmt.query_map(params![ref_code], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, request_id, profile_id, broker_id, mailbox_id,
+                        message_id, recipient_email, subject, template_key,
+                        disclosure_stage, raw_eml, sent_at
+                 FROM sent_messages
+                 ORDER BY sent_at DESC",
+            )?;
+            let rows = stmt.query_map([], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
+        }
+    }
+
     pub fn stats(&self) -> Result<VaultStats, VaultError> {
         let profile_count: usize = self
             .conn
@@ -521,6 +771,9 @@ impl Vault {
         let broker_count: usize = self
             .conn
             .query_row("SELECT COUNT(*) FROM brokers", [], |r| r.get(0))?;
+        let sent_message_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sent_messages", [], |r| r.get(0))?;
 
         let mut stmt = self
             .conn
@@ -536,6 +789,7 @@ impl Vault {
             profile_count,
             mailbox_count,
             broker_count,
+            sent_message_count,
             request_counts_by_status: by_status,
         })
     }

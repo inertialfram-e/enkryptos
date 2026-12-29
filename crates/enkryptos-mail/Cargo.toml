@@ -1,0 +1,24 @@
+[package]
+name = "enkryptos-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+description = "Rate-limited Gmail SMTP dispatcher, dry-run previewer, and encrypted EML archiver for Enkryptos"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+enkryptos-core.workspace = true
+enkryptos-templates.workspace = true
+enkryptos-vault.workspace = true
+lettre.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

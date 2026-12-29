@@ -5,7 +5,9 @@ use enkryptos_core::{
     Address, IncomingReply, Jurisdiction, MailboxConfig, PiiRedactor, Profile, ReplyClassifier,
     RequestStatus, RuleBasedClassifier, Tier, federal_opt_out_checklist,
 };
+use enkryptos_mail::{DispatchEngine, DispatchItemOutcome, DispatchOptions};
 use enkryptos_registry::{import_ca_cppa_csv, load_brokers_from_dir};
+use enkryptos_templates::DisclosureStage;
 use enkryptos_vault::Vault;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -57,6 +59,35 @@ enum Commands {
         #[command(subcommand)]
         action: RequestAction,
     },
+    /// Preview (dry-run by default) or send queued email deletion requests via Gmail SMTP.
+    Dispatch {
+        /// Profile UUID (auto-selected if only one profile exists).
+        #[arg(long)]
+        profile_id: Option<Uuid>,
+        /// Optional override mailbox UUID.
+        #[arg(long)]
+        mailbox_id: Option<Uuid>,
+        /// Actually send emails over SMTP and archive them in SQLCipher (omit for safe dry-run).
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        /// Maximum number of emails to process in this run.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// PII disclosure stage: `initial` (minimal PII, default) or `verification`.
+        #[arg(long, default_value = "initial")]
+        stage: String,
+        /// Optional directory to write dry-run `.eml` preview files for inspection.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Print full rendered email bodies during dry-run preview.
+        #[arg(long, default_value_t = false)]
+        print_body: bool,
+    },
+    /// Inspect archived `.eml` receipts stored encrypted in the SQLCipher vault.
+    Message {
+        #[command(subcommand)]
+        action: MessageAction,
+    },
     /// Test the offline rule-based reply classifier & PII redactor on sample text.
     ClassifyTest {
         #[arg(long, default_value = "privacy@examplebroker.com")]
@@ -70,6 +101,18 @@ enum Commands {
     Checklist,
     /// Show overall vault & removal status summary.
     Status,
+}
+
+#[derive(Subcommand)]
+enum MessageAction {
+    /// List archived sent emails (optionally filtered by request reference code).
+    List {
+        #[arg(long)]
+        reference: Option<String>,
+        /// Print the full raw RFC 5322 `.eml` body from the encrypted vault.
+        #[arg(long, default_value_t = false)]
+        show_eml: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -112,6 +155,13 @@ struct ProfileAddArgs {
 enum ProfileAction {
     /// Add a family member profile (defaults to US-NY jurisdiction).
     Add(Box<ProfileAddArgs>),
+    /// Bind a default Gmail / SMTP+IMAP mailbox to a family profile.
+    AssignMailbox {
+        #[arg(long)]
+        profile_id: Uuid,
+        #[arg(long)]
+        mailbox_id: Uuid,
+    },
     /// List stored family profiles (minimal summary; full PII stays in vault).
     List,
 }
@@ -291,6 +341,17 @@ async fn main() -> Result<()> {
                     jur.default_template_key(minor)
                 );
             }
+            ProfileAction::AssignMailbox {
+                profile_id,
+                mailbox_id,
+            } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let updated = vault.assign_profile_mailbox(profile_id, mailbox_id)?;
+                println!(
+                    "Assigned mailbox {} as default for profile {} ({})",
+                    mailbox_id, updated.id, updated.full_name
+                );
+            }
             ProfileAction::List => {
                 let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
                 let profiles = vault.list_profiles()?;
@@ -452,6 +513,160 @@ async fn main() -> Result<()> {
             }
         },
 
+        Commands::Dispatch {
+            profile_id,
+            mailbox_id,
+            live,
+            limit,
+            stage,
+            out_dir,
+            print_body,
+        } => {
+            let disclosure_stage = match stage.to_ascii_lowercase().as_str() {
+                "initial" => DisclosureStage::Initial,
+                "verification" => DisclosureStage::Verification,
+                other => bail!("invalid --stage `{other}`: expected `initial` or `verification`"),
+            };
+            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+            let pid = match profile_id {
+                Some(id) => id,
+                None => {
+                    let profiles = vault.list_profiles()?;
+                    if profiles.len() == 1 {
+                        profiles[0].id
+                    } else {
+                        bail!(
+                            "specify --profile-id (found {} profiles in vault)",
+                            profiles.len()
+                        );
+                    }
+                }
+            };
+
+            let engine = if live {
+                DispatchEngine::live_gmail()
+            } else {
+                DispatchEngine::dry_run()
+            };
+            let opts = DispatchOptions {
+                dry_run: !live,
+                max_batch: limit,
+                disclosure_stage,
+                preview_out_dir: out_dir,
+                ..Default::default()
+            };
+
+            let report = engine
+                .dispatch_queued_for_profile(&mut vault, pid, mailbox_id, &opts)
+                .await?;
+
+            let mode = if report.dry_run { "DRY-RUN" } else { "LIVE" };
+            println!(
+                "[{mode}] Mailbox: {} (24h sent before run: {}/{})",
+                report.mailbox_email, report.sent_in_last_24h_before, report.daily_limit
+            );
+
+            for item in &report.items {
+                match item {
+                    DispatchItemOutcome::DryRunPreview {
+                        reference_code,
+                        broker_id,
+                        recipient_email,
+                        reply_to,
+                        subject,
+                        template_key,
+                        disclosed_fields,
+                        body_text,
+                        preview_file,
+                    } => {
+                        println!(
+                            "  PREVIEW | {reference_code} | {broker_id:<18} -> {recipient_email} | reply-to={reply_to} | tmpl={template_key} | pii={disclosed_fields:?}"
+                        );
+                        if let Some(p) = preview_file {
+                            println!("            saved: {}", p.display());
+                        }
+                        if print_body {
+                            println!("--- Subject: {subject} ---\n{body_text}---\n");
+                        }
+                    }
+                    DispatchItemOutcome::Sent {
+                        reference_code,
+                        broker_id,
+                        recipient_email,
+                        message_id,
+                        template_key,
+                        disclosed_fields,
+                    } => {
+                        println!(
+                            "  SENT    | {reference_code} | {broker_id:<18} -> {recipient_email} | tmpl={template_key} | pii={disclosed_fields:?} | msg={message_id}"
+                        );
+                    }
+                    DispatchItemOutcome::SkippedWebFormOnly {
+                        reference_code,
+                        broker_id,
+                        web_form_url,
+                    } => {
+                        println!(
+                            "  WEBONLY | {reference_code} | {broker_id:<18} (use web-form queue: {})",
+                            web_form_url.as_deref().unwrap_or("-")
+                        );
+                    }
+                    DispatchItemOutcome::SkippedDailyCapReached {
+                        reference_code,
+                        broker_id,
+                    } => {
+                        println!(
+                            "  CAP-HIT | {reference_code} | {broker_id:<18} (deferred until 24h window resets)"
+                        );
+                    }
+                    DispatchItemOutcome::Failed {
+                        reference_code,
+                        broker_id,
+                        error,
+                    } => {
+                        println!("  FAILED  | {reference_code} | {broker_id:<18} | {error}");
+                    }
+                }
+            }
+
+            println!(
+                "Summary: sent={}, previews={}, web_form_only={}, daily_cap_deferred={}",
+                report.sent_count(),
+                report.preview_count(),
+                report.skipped_web_only_count(),
+                report.skipped_cap_count()
+            );
+        }
+
+        Commands::Message { action } => match action {
+            MessageAction::List {
+                reference,
+                show_eml,
+            } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let msgs = vault.list_sent_messages(reference.as_deref())?;
+                if msgs.is_empty() {
+                    println!("No archived sent messages found.");
+                } else {
+                    for m in msgs {
+                        println!(
+                            "[{}] {} | {} -> {} | tmpl={} | stage={} | {}",
+                            m.sent_at.format("%Y-%m-%d %H:%M"),
+                            m.broker_id,
+                            m.message_id,
+                            m.recipient_email,
+                            m.template_key,
+                            m.disclosure_stage,
+                            m.subject
+                        );
+                        if show_eml {
+                            println!("--- RAW EML ---\n{}\n--- END EML ---\n", m.raw_eml);
+                        }
+                    }
+                }
+            }
+        },
+
         Commands::ClassifyTest {
             from,
             subject,
@@ -492,6 +707,7 @@ async fn main() -> Result<()> {
             println!("  Family Profiles: {}", stats.profile_count);
             println!("  Mailboxes:       {}", stats.mailbox_count);
             println!("  Brokers Loaded:  {}", stats.broker_count);
+            println!("  Archived Emails: {}", stats.sent_message_count);
             if stats.request_counts_by_status.is_empty() {
                 println!("  Requests:        0");
             } else {

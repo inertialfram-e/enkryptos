@@ -4,6 +4,8 @@ members = [
     "crates/enkryptos-core",
     "crates/enkryptos-vault",
     "crates/enkryptos-registry",
+    "crates/enkryptos-templates",
+    "crates/enkryptos-mail",
     "crates/enkryptos-cli",
 ]
 
@@ -16,6 +18,8 @@ rust-version = "1.85"
 enkryptos-core = { path = "crates/enkryptos-core" }
 enkryptos-vault = { path = "crates/enkryptos-vault" }
 enkryptos-registry = { path = "crates/enkryptos-registry" }
+enkryptos-templates = { path = "crates/enkryptos-templates" }
+enkryptos-mail = { path = "crates/enkryptos-mail" }
 
 anyhow = "1"
 argon2 = "0.5"
@@ -24,6 +28,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
 hex = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+minijinja = "2"
 rand = "0.8"
 regex = "1"
 rpassword = "7"
@@ -33,7 +39,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
