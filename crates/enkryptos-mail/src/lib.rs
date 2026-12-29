@@ -18,11 +18,13 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod imap;
+pub mod scheduler;
 
 pub use imap::{
     GmailImapSource, ImapFetchBatch, ImapSource, ParsedInboundEmail, PollItemSummary, PollOptions,
     PollReport, RawImapMessage, ReplySyncEngine, parse_raw_email,
 };
+pub use scheduler::{SchedulerConfig, SchedulerTickReport, run_scheduler_tick};
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -241,6 +243,10 @@ pub struct DispatchOptions {
     pub max_delay_ms: u64,
     /// Optional directory where dry-run `.eml` previews are written for review.
     pub preview_out_dir: Option<PathBuf>,
+    /// Also dispatch `overdue` requests as follow-up emails (using the `follow_up` template).
+    pub include_overdue_followups: bool,
+    /// Follow-up SLA window (days) used when re-sending an `overdue` request.
+    pub follow_up_sla_days: Option<u16>,
 }
 
 impl Default for DispatchOptions {
@@ -252,6 +258,8 @@ impl Default for DispatchOptions {
             min_delay_ms: 3_000,
             max_delay_ms: 8_000,
             preview_out_dir: None,
+            include_overdue_followups: false,
+            follow_up_sla_days: Some(15),
         }
     }
 }
@@ -372,7 +380,10 @@ impl DispatchEngine {
         let mut remaining_daily_budget =
             usize::from(mailbox.daily_send_limit).saturating_sub(sent_last_24h);
 
-        let queued = vault.list_requests(Some(profile_id), Some(RequestStatus::Queued))?;
+        let mut candidates = vault.list_requests(Some(profile_id), Some(RequestStatus::Queued))?;
+        if options.include_overdue_followups {
+            candidates.extend(vault.list_requests(Some(profile_id), Some(RequestStatus::Overdue))?);
+        }
 
         if let Some(dir) = &options.preview_out_dir {
             if options.dry_run {
@@ -390,7 +401,7 @@ impl DispatchEngine {
 
         let mut processed_emails = 0usize;
 
-        for req in queued {
+        for req in candidates {
             if processed_emails >= options.max_batch {
                 break;
             }
@@ -484,9 +495,16 @@ impl DispatchEngine {
                         raw_eml: prepared.raw_eml.clone(),
                         sent_at,
                     };
+                    let sla_days = if req.status == RequestStatus::Overdue {
+                        options
+                            .follow_up_sla_days
+                            .unwrap_or(broker.expected_sla_days)
+                    } else {
+                        broker.expected_sla_days
+                    };
                     vault.record_dispatched_email(
                         &req.reference_code,
-                        broker.expected_sla_days,
+                        sla_days,
                         &record,
                     )?;
                     tracing::info!(
@@ -766,5 +784,63 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn overdue_followup_dispatches_with_followup_template_and_sla() {
+        let (_dir, mut vault, profile_id, _mailbox_id) = setup_test_vault(5);
+        let mock = Arc::new(RecordingMockTransport::default());
+        let engine = DispatchEngine::new(mock.clone());
+
+        // Move one email broker request to Sent (attempt 1) -> Overdue.
+        let req = vault
+            .list_requests(Some(profile_id), Some(RequestStatus::Queued))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.broker_id == "acxiom")
+            .unwrap();
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Sent, None)
+            .unwrap();
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Overdue, None)
+            .unwrap();
+
+        let before = Utc::now();
+        let opts = DispatchOptions {
+            dry_run: false,
+            max_batch: 10,
+            min_delay_ms: 0,
+            max_delay_ms: 0,
+            include_overdue_followups: true,
+            follow_up_sla_days: Some(12),
+            ..Default::default()
+        };
+
+        let report = engine
+            .dispatch_queued_for_profile(&mut vault, profile_id, None, &opts)
+            .await
+            .unwrap();
+
+        assert_eq!(report.sent_count(), 2); // 1 remaining queued email + 1 overdue follow-up
+        let followup_sent = mock
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.reference_code == req.reference_code)
+            .cloned()
+            .expect("overdue follow-up must be sent");
+        assert_eq!(followup_sent.template_key, "follow_up");
+
+        let updated = vault
+            .find_request_by_reference(&req.reference_code)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, RequestStatus::Sent);
+        assert_eq!(updated.attempt_count, 2);
+        let next = updated.next_action_at.unwrap();
+        assert!(next >= before + chrono::Duration::days(11));
+        assert!(next <= before + chrono::Duration::days(13));
     }
 }

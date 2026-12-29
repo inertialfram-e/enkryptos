@@ -2,18 +2,19 @@
 
 A **local-first, self-hosted, family-ready data-broker removal tool** written in Rust — built to own your personal privacy pipeline without paying recurring SaaS subscriptions or handing family PII to a third-party vendor.
 
-> **Status:** Milestone 4 (Encrypted Vault v4, Family Profiles, Declarative Broker Registry + CA CPPA CSV Importer, MiniJinja Templates with PII Minimization, Rate-Limited Gmail SMTP Dispatcher, Gmail IMAP Reply Poller + Optional Local LLM Fallback, and Embedded Axum Family Web Dashboard).
+> **Status:** Milestone 5 (Encrypted Vault v4 with Lifecycle Maintenance & Re-Checks, Family Profiles, Broker Registry + CA CPPA Importer, MiniJinja Templates, Rate-Limited Gmail SMTP + Overdue Follow-Ups, Gmail IMAP Poller + Optional Local LLM Fallback, Embedded Axum Dashboard with Integrated Background Scheduler, Headless Daemon + `systemd-creds`, Proxmox LXC Installer, TLA+ & Lean 4 Formal Verification, and GitHub Actions CI).
 
 ---
 
 ## Why Enkryptōs?
 
 - **Zero third-party PII custody:** Family names, previous addresses, phone numbers, emails, Gmail App Passwords, checklist progress, and archived sent/received `.eml` messages live in a single **SQLCipher (AES-256)** encrypted SQLite database derived from your master passphrase via **Argon2id**, with sensitive fields wiped from RAM via `zeroize`.
-- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies (`rustls` + bundled SQLCipher + embedded HTML/CSS/JS assets), designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit included in [`deploy/enkryptos.service`](deploy/enkryptos.service)).
+- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies (`rustls` + bundled SQLCipher + embedded HTML/CSS/JS assets), designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit and installer in [`deploy/`](deploy/)).
 - **Honest Jurisdiction Strategy (including New York):** Never falsifies state/EU residency. Uses polite universal US deletion/opt-out requests for states without a comprehensive adult statute (such as New York), automatically supports the **New York Child Data Protection Act (GBL Art. 39-FF)** for family members under 18, and tracks `jurisdiction_restricted` brokers cleanly so you can re-enable them if state law changes.
 - **Tiered PII Minimization:** Avoids leaking full street addresses and phone numbers to hundreds of brokers that may not have your data. Starts with high-visibility Tier 1 people-search sites and minimal-PII Tier 2 requests.
 - **Gmail-First Multi-Account Support:** Supports a dedicated Gmail per family member or a shared family privacy Gmail with plus-addressing (`Reply-To: user+enk-broker@gmail.com`) and conservative daily sending limits (15–20/day).
 - **Pluggable LLM Architecture:** Deterministic offline rule-based reply classification by default, with optional fallback to any OpenAI-compatible / local Ollama endpoint (`enkryptos-llm`) after automatic `PiiRedactor` scrubbing.
+- **Automated Maintenance & Re-Checks:** Enforces broker SLAs (`sent -> overdue`), escalates after max follow-up attempts (`overdue -> non_compliant`), and automatically cycles `removed` / `no_record` requests back through `recheck_due -> queued` after 90/180 days.
 
 ---
 
@@ -21,20 +22,25 @@ A **local-first, self-hosted, family-ready data-broker removal tool** written in
 
 ```text
 enkryptos/
+├── .github/workflows/ci.yml      # Rust, broker YAML schema, LXC syntax, and TLA+/Lean 4 CI
 ├── brokers/
-│   ├── schema.json               # JSON Schema for broker YAML files
+│   ├── schema.json               # JSON Schema (Draft 2020-12) for broker YAML files
 │   └── starter/                  # Curated Tier 1 & Tier 2 starter brokers
 ├── deploy/
-│   └── enkryptos.service         # Hardened systemd unit for Proxmox LXC
+│   ├── enkryptos.service         # Hardened systemd unit for Proxmox LXC
+│   └── install-lxc.sh            # Debian/Ubuntu Proxmox LXC installer
+├── proofs/                       # Lean 4 proofs (PII minimization, state machine, URL safety)
+├── specs/                        # TLA+ specs (RequestLifecycle, VaultSession)
+├── CONTRIBUTING.md               # Contribution, broker YAML, and verification guide
 └── crates/
     ├── enkryptos-core/           # Domain models, state machine, ReplyClassifier & PII redactor
-    ├── enkryptos-vault/          # SQLCipher encrypted SQLite vault v4 + Argon2id KDF + EML archive
+    ├── enkryptos-vault/          # SQLCipher vault v4 + Argon2id KDF + EML archive + maintenance
     ├── enkryptos-registry/       # YAML loader, validator, CA CPPA CSV importer
     ├── enkryptos-templates/      # MiniJinja jurisdiction templates + strict PII minimization
     ├── enkryptos-llm/            # Optional OpenAI-compatible / Ollama fallback classifier
-    ├── enkryptos-mail/           # Rate-limited Gmail SMTP dispatcher + Gmail IMAPS reply poller
-    ├── enkryptos-web/            # Embedded Axum family dashboard (zero CDN / Node deps)
-    └── enkryptos-cli/            # Single binary CLI (`enkryptos`)
+    ├── enkryptos-mail/           # Gmail SMTP dispatcher, IMAPS poller, and scheduler tick engine
+    ├── enkryptos-web/            # Embedded Axum family dashboard + background scheduler loop
+    └── enkryptos-cli/            # Single binary CLI & daemon (`enkryptos`)
 ```
 
 ---
@@ -78,8 +84,14 @@ cargo run -p enkryptos-cli -- request queue --vault ./vault/enkryptos.db --tier 
 # Safe dry-run preview (inspect every recipient, Reply-To, and disclosed PII field before sending!)
 cargo run -p enkryptos-cli -- dispatch --vault ./vault/enkryptos.db --print-body
 
-# Send live via Gmail SMTP (respects 24h daily cap & archives encrypted .eml receipts)
-cargo run -p enkryptos-cli -- dispatch --vault ./vault/enkryptos.db --live --limit 10
+# Send live via Gmail SMTP (include --include-followups to follow up on overdue requests)
+cargo run -p enkryptos-cli -- dispatch --vault ./vault/enkryptos.db --live --limit 10 --include-followups
+
+# Run lifecycle maintenance (SLA overdue checks, non-compliance escalation, 90/180-day re-checks)
+cargo run -p enkryptos-cli -- maintain --vault ./vault/enkryptos.db
+
+# Run headless maintenance + IMAP polling daemon (add --auto-dispatch for live sends, or --once for cron)
+cargo run -p enkryptos-cli -- daemon --vault ./vault/enkryptos.db --once
 
 # Poll Gmail IMAP for broker replies (offline rules only, or add --llm-url for local Ollama fallback)
 cargo run -p enkryptos-cli -- poll --vault ./vault/enkryptos.db \
@@ -93,6 +105,9 @@ cargo run -p enkryptos-cli -- message list --vault ./vault/enkryptos.db
 
 # View high-impact US federal opt-out checklist
 cargo run -p enkryptos-cli -- checklist
+
+# Install on an unprivileged Debian/Ubuntu Proxmox LXC container
+sudo ./deploy/install-lxc.sh
 ```
 
 ---
@@ -103,7 +118,7 @@ cargo run -p enkryptos-cli -- checklist
 - [x] **Milestone 2:** `enkryptos-templates` (MiniJinja templates with strict PII minimization) + `enkryptos-mail` rate-limited Gmail SMTP dispatcher (`rustls`), dry-run preview mode, and encrypted `.eml` archival in SQLCipher.
 - [x] **Milestone 3:** Gmail IMAPS reply poller (`async-imap` + `tokio-rustls` + `mail-parser`), 4-level request matching cascade, verification-link extraction, and `enkryptos-llm` optional OpenAI-compatible/Ollama fallback classifier with automatic PII redaction.
 - [x] **Milestone 4:** Embedded Axum local web dashboard (`enkryptos-web`) with passphrase unlock/lock, CSRF + Fetch Metadata + CSP hardening, per-family-member overview, guided Tier 1 web-form queue with minimal-PII copy buttons, inbox triage with sanitized verification links, responsive request tracker, and SQLCipher v4 federal opt-out checklist.
-- [ ] **Milestone 5:** Background daemon scheduler (follow-ups & 90/180-day re-checks), Proxmox LXC install script, and GitHub Actions CI.
+- [x] **Milestone 5:** Lifecycle maintenance & 90/180-day re-check scheduler, overdue follow-up dispatch, headless `daemon` & integrated `serve` background loop with graceful shutdown and `systemd-creds` support, Proxmox LXC install script, `CONTRIBUTING.md`, and GitHub Actions CI (Rust + broker YAML schema + TLA+/Lean 4 formal verification).
 
 ---
 

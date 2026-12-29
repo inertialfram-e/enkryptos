@@ -9,13 +9,17 @@ User=enkryptos
 Group=enkryptos
 WorkingDirectory=/var/lib/enkryptos
 
+# Optional environment overrides (e.g., ENKRYPTOS_BIND, ENKRYPTOS_SECURE_COOKIES,
+# ENKRYPTOS_POLL_INTERVAL_MINS=15, ENKRYPTOS_AUTO_DISPATCH=true, ENKRYPTOS_LLM_URL).
+EnvironmentFile=-/etc/enkryptos/env
+
 # Bind loopback by default; for LAN / Tailscale family access, run behind Caddy/Tailscale Serve HTTPS
-# with `--bind 0.0.0.0:8080 --secure-cookies` (or pass via ENKRYPTOS_BIND / ENKRYPTOS_SECURE_COOKIES).
-ExecStart=/usr/local/bin/enkryptos serve --vault /var/lib/enkryptos/vault.db --bind 127.0.0.1:8080
+# with `--bind 0.0.0.0:8080 --secure-cookies` (or set via /etc/enkryptos/env).
+ExecStart=/usr/local/bin/enkryptos serve --vault /var/lib/enkryptos/vault.db --starter-dir /usr/local/share/enkryptos/brokers/starter --bind 127.0.0.1:8080
 Restart=on-failure
 RestartSec=10
 
-# Passphrase can be supplied via systemd-creds in Proxmox LXC:
+# Optional unattended vault unlock for background scheduler via systemd-creds in Proxmox LXC:
 #   systemd-ask-password -n | systemd-creds encrypt --name=vault-passphrase - /etc/credstore.encrypted/enkryptos.passphrase
 # LoadCredentialEncrypted=vault-passphrase:/etc/credstore.encrypted/enkryptos.passphrase
 

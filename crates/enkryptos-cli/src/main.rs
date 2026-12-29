@@ -7,15 +7,17 @@ use enkryptos_core::{
 };
 use enkryptos_llm::{LlmConfig, OpenAiCompatibleClassifier};
 use enkryptos_mail::{
-    DispatchEngine, DispatchItemOutcome, DispatchOptions, PollOptions, ReplySyncEngine,
+    DispatchEngine, DispatchItemOutcome, DispatchOptions, GmailImapSource, GmailSmtpTransport,
+    PollOptions, ReplySyncEngine, SchedulerConfig, run_scheduler_tick,
 };
 use enkryptos_registry::{import_ca_cppa_csv, load_brokers_from_dir};
 use enkryptos_templates::DisclosureStage;
-use enkryptos_vault::Vault;
+use enkryptos_vault::{MaintenancePolicy, Vault};
 use enkryptos_web::WebConfig;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -33,6 +35,10 @@ struct Cli {
     /// Optional env var holding the vault passphrase (for headless/CI/systemd-creds use).
     #[arg(long, global = true, env = "ENKRYPTOS_PASSPHRASE", hide_env_values = true)]
     passphrase: Option<String>,
+
+    /// Optional file path containing the vault passphrase (e.g., systemd credential file).
+    #[arg(long, global = true, env = "ENKRYPTOS_PASSPHRASE_FILE")]
+    passphrase_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -88,7 +94,27 @@ enum Commands {
         /// Print full rendered email bodies during dry-run preview.
         #[arg(long, default_value_t = false)]
         print_body: bool,
+        /// Also dispatch `overdue` requests as follow-up emails.
+        #[arg(long, default_value_t = false)]
+        include_followups: bool,
+        /// Follow-up SLA window (days) used when re-sending an `overdue` request.
+        #[arg(long, default_value_t = 15)]
+        follow_up_days: u16,
     },
+    /// Enforce SLA deadlines, non-compliance escalation, and 90/180-day re-check cycles.
+    Maintain {
+        /// Maximum send attempts (initial + follow-ups) before marking overdue -> non_compliant.
+        #[arg(long, default_value_t = 3)]
+        max_attempts: u32,
+        /// Follow-up SLA window in days.
+        #[arg(long, default_value_t = 15)]
+        follow_up_days: u16,
+        /// Keep expired removed/no_record requests in `recheck_due` instead of auto-requeueing.
+        #[arg(long, default_value_t = false)]
+        no_auto_requeue: bool,
+    },
+    /// Run headless lifecycle maintenance, IMAP polling, and optional live auto-dispatch.
+    Daemon(Box<DaemonArgs>),
     /// Inspect archived `.eml` receipts stored encrypted in the SQLCipher vault.
     Message {
         #[command(subcommand)]
@@ -119,6 +145,40 @@ enum Commands {
 }
 
 #[derive(clap::Args)]
+struct DaemonArgs {
+    /// Minutes between scheduler ticks (minimum 1 minute).
+    #[arg(long, env = "ENKRYPTOS_POLL_INTERVAL_MINS", default_value_t = 15)]
+    poll_interval_mins: u64,
+    /// Enable live SMTP dispatch of queued and overdue follow-up emails (off by default).
+    #[arg(long, env = "ENKRYPTOS_AUTO_DISPATCH", default_value_t = false)]
+    auto_dispatch: bool,
+    /// Maximum live emails sent per profile per tick when `--auto-dispatch` is enabled.
+    #[arg(long, default_value_t = 5)]
+    max_batch: usize,
+    /// Maximum send attempts before marking overdue -> non_compliant.
+    #[arg(long, default_value_t = 3)]
+    max_attempts: u32,
+    /// Follow-up SLA window in days.
+    #[arg(long, default_value_t = 15)]
+    follow_up_days: u16,
+    /// Keep expired removed/no_record requests in `recheck_due` instead of auto-requeueing.
+    #[arg(long, default_value_t = false)]
+    no_auto_requeue: bool,
+    /// Run a single maintenance/poll/dispatch tick and exit (for cron or systemd timers).
+    #[arg(long, default_value_t = false)]
+    once: bool,
+    /// Optional OpenAI-compatible / Ollama base URL for classifying ambiguous replies.
+    #[arg(long, env = "ENKRYPTOS_LLM_URL")]
+    llm_url: Option<String>,
+    /// Model name to use when `--llm-url` is set.
+    #[arg(long, env = "ENKRYPTOS_LLM_MODEL", default_value = "llama3.2")]
+    llm_model: String,
+    /// Optional Bearer API key for the LLM endpoint.
+    #[arg(long, env = "ENKRYPTOS_LLM_API_KEY", hide_env_values = true)]
+    llm_api_key: Option<String>,
+}
+
+#[derive(clap::Args)]
 struct ServeArgs {
     /// Address and port to bind (default loopback only; use 0.0.0.0:8080 behind Tailscale/Caddy).
     #[arg(long, env = "ENKRYPTOS_BIND", default_value = "127.0.0.1:8080")]
@@ -132,6 +192,21 @@ struct ServeArgs {
     /// Force Secure/__Host- cookies (enable when serving behind HTTPS / Caddy / Tailscale Serve).
     #[arg(long, env = "ENKRYPTOS_SECURE_COOKIES", default_value_t = false)]
     secure_cookies: bool,
+    /// Minutes between background maintenance/IMAP ticks (minimum 1 minute).
+    #[arg(long, env = "ENKRYPTOS_POLL_INTERVAL_MINS", default_value_t = 15)]
+    poll_interval_mins: u64,
+    /// Enable live SMTP auto-dispatch during background ticks (off by default).
+    #[arg(long, env = "ENKRYPTOS_AUTO_DISPATCH", default_value_t = false)]
+    auto_dispatch: bool,
+    /// Disable the integrated background scheduler task.
+    #[arg(long, default_value_t = false)]
+    no_scheduler: bool,
+    /// Maximum send attempts before marking overdue -> non_compliant.
+    #[arg(long, default_value_t = 3)]
+    max_attempts: u32,
+    /// Follow-up SLA window in days.
+    #[arg(long, default_value_t = 15)]
+    follow_up_days: u16,
     /// Optional OpenAI-compatible / Ollama base URL for classifying ambiguous replies.
     #[arg(long, env = "ENKRYPTOS_LLM_URL")]
     llm_url: Option<String>,
@@ -320,12 +395,54 @@ enum RequestAction {
     },
 }
 
-fn read_passphrase(provided: Option<&str>, confirm: bool) -> Result<Zeroizing<String>> {
-    if let Some(p) = provided {
+fn resolve_non_interactive_passphrase(
+    cli_pass: Option<&str>,
+    pass_file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>> {
+    if let Some(p) = cli_pass {
         if p.is_empty() {
             bail!("passphrase cannot be empty");
         }
-        return Ok(Zeroizing::new(p.to_string()));
+        return Ok(Some(Zeroizing::new(p.to_string())));
+    }
+    if let Some(path) = pass_file {
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read passphrase file {}", path.display()))?,
+        );
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            bail!("passphrase file {} is empty", path.display());
+        }
+        return Ok(Some(Zeroizing::new(trimmed.to_string())));
+    }
+    if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let cred_path = Path::new(&cred_dir).join("vault-passphrase");
+        if cred_path.is_file() {
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(&cred_path).with_context(|| {
+                    format!(
+                        "failed to read systemd credential file {}",
+                        cred_path.display()
+                    )
+                })?,
+            );
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                return Ok(Some(Zeroizing::new(trimmed.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_passphrase(
+    provided: Option<&str>,
+    pass_file: Option<&Path>,
+    confirm: bool,
+) -> Result<Zeroizing<String>> {
+    if let Some(p) = resolve_non_interactive_passphrase(provided, pass_file)? {
+        return Ok(p);
     }
     let first = Zeroizing::new(rpassword::prompt_password("Vault passphrase: ")?);
     if first.is_empty() {
@@ -340,8 +457,8 @@ fn read_passphrase(provided: Option<&str>, confirm: bool) -> Result<Zeroizing<St
     Ok(first)
 }
 
-fn open_vault(path: &Path, passphrase: Option<&str>) -> Result<Vault> {
-    let pass = read_passphrase(passphrase, false)?;
+fn open_vault(path: &Path, passphrase: Option<&str>, pass_file: Option<&Path>) -> Result<Vault> {
+    let pass = read_passphrase(passphrase, pass_file, false)?;
     Vault::open(path, &pass).with_context(|| format!("failed to unlock vault at {}", path.display()))
 }
 
@@ -358,12 +475,16 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Vault { action } => match action {
             VaultAction::Init => {
-                let pass = read_passphrase(cli.passphrase.as_deref(), true)?;
+                let pass = read_passphrase(
+                    cli.passphrase.as_deref(),
+                    cli.passphrase_file.as_deref(),
+                    true,
+                )?;
                 let _vault = Vault::init(&cli.vault, &pass)?;
                 println!("Initialized encrypted SQLCipher vault at {}", cli.vault.display());
             }
             VaultAction::Audit { limit } => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 for ev in vault.recent_audit_events(limit)? {
                     println!(
                         "[{}] {:<20} {:<14} {}",
@@ -393,7 +514,7 @@ async fn main() -> Result<()> {
                 if email.is_empty() {
                     bail!("at least one --email is required");
                 }
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let jur = Jurisdiction::from_code(&jurisdiction);
                 let now = Utc::now();
                 let profile = Profile {
@@ -428,7 +549,7 @@ async fn main() -> Result<()> {
                 profile_id,
                 mailbox_id,
             } => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let updated = vault.assign_profile_mailbox(profile_id, mailbox_id)?;
                 println!(
                     "Assigned mailbox {} as default for profile {} ({})",
@@ -436,7 +557,7 @@ async fn main() -> Result<()> {
                 );
             }
             ProfileAction::List => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let profiles = vault.list_profiles()?;
                 if profiles.is_empty() {
                     println!("No family profiles stored yet.");
@@ -462,7 +583,7 @@ async fn main() -> Result<()> {
                 app_password,
                 daily_limit,
             } => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let secret = match app_password {
                     Some(s) if !s.is_empty() => Zeroizing::new(s),
                     _ => Zeroizing::new(rpassword::prompt_password("Gmail App Password: ")?),
@@ -483,7 +604,7 @@ async fn main() -> Result<()> {
                 );
             }
             MailboxAction::List => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let boxes = vault.list_mailboxes()?;
                 if boxes.is_empty() {
                     println!("No mailboxes configured yet.");
@@ -505,13 +626,13 @@ async fn main() -> Result<()> {
             }
             RegistryAction::ImportDir { dir } => {
                 let brokers = load_brokers_from_dir(&dir)?;
-                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let count = vault.upsert_brokers(&brokers)?;
                 println!("Imported {count} broker(s) from {} into vault.", dir.display());
             }
             RegistryAction::ImportCaCsv { csv } => {
                 let brokers = import_ca_cppa_csv(&csv)?;
-                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let count = vault.upsert_brokers(&brokers)?;
                 println!(
                     "Imported {count} registered broker(s) from California CPPA CSV {}.",
@@ -520,7 +641,7 @@ async fn main() -> Result<()> {
             }
             RegistryAction::List { tier } => {
                 let tier_filter = tier.map(Tier::try_from).transpose().map_err(anyhow::Error::msg)?;
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let brokers = vault.list_brokers(tier_filter)?;
                 for b in brokers {
                     let ch = b
@@ -541,7 +662,7 @@ async fn main() -> Result<()> {
         Commands::Request { action } => match action {
             RequestAction::Queue { profile_id, tier } => {
                 let tier_enum = Tier::try_from(tier).map_err(anyhow::Error::msg)?;
-                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let pid = match profile_id {
                     Some(id) => id,
                     None => {
@@ -567,7 +688,7 @@ async fn main() -> Result<()> {
                     ),
                     None => None,
                 };
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let reqs = vault.list_requests(profile_id, st_filter)?;
                 if reqs.is_empty() {
                     println!("No matching requests.");
@@ -587,7 +708,7 @@ async fn main() -> Result<()> {
             } => {
                 let next = RequestStatus::parse_str(&status)
                     .ok_or_else(|| anyhow::anyhow!("unknown status `{status}`"))?;
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let updated = vault.transition_request_by_ref(&reference, next, note)?;
                 println!(
                     "Updated {} ({}) -> {}",
@@ -604,13 +725,15 @@ async fn main() -> Result<()> {
             stage,
             out_dir,
             print_body,
+            include_followups,
+            follow_up_days,
         } => {
             let disclosure_stage = match stage.to_ascii_lowercase().as_str() {
                 "initial" => DisclosureStage::Initial,
                 "verification" => DisclosureStage::Verification,
                 other => bail!("invalid --stage `{other}`: expected `initial` or `verification`"),
             };
-            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
             let pid = match profile_id {
                 Some(id) => id,
                 None => {
@@ -636,6 +759,8 @@ async fn main() -> Result<()> {
                 max_batch: limit,
                 disclosure_stage,
                 preview_out_dir: out_dir,
+                include_overdue_followups: include_followups,
+                follow_up_sla_days: Some(follow_up_days),
                 ..Default::default()
             };
 
@@ -726,7 +851,7 @@ async fn main() -> Result<()> {
                 reference,
                 show_eml,
             } => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let msgs = vault.list_sent_messages(reference.as_deref())?;
                 if msgs.is_empty() {
                     println!("No archived sent messages found.");
@@ -760,7 +885,7 @@ async fn main() -> Result<()> {
                 llm_model,
                 llm_api_key,
             } = *args;
-            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
 
             let llm_fallback: Option<Arc<dyn ReplyClassifier>> = match llm_url {
                 Some(url) if !url.trim().is_empty() => {
@@ -824,7 +949,7 @@ async fn main() -> Result<()> {
                 show_links,
                 show_body,
             } => {
-                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let replies = vault.list_received_replies(classification.as_deref(), limit)?;
                 if replies.is_empty() {
                     println!("No received replies matching filter.");
@@ -888,7 +1013,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Status => {
-            let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+            let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
             let stats = vault.stats()?;
             println!("Enkryptōs Vault Summary ({}):", cli.vault.display());
             println!("  Family Profiles:  {}", stats.profile_count);
@@ -906,12 +1031,129 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Maintain {
+            max_attempts,
+            follow_up_days,
+            no_auto_requeue,
+        } => {
+            let mut vault = open_vault(
+                &cli.vault,
+                cli.passphrase.as_deref(),
+                cli.passphrase_file.as_deref(),
+            )?;
+            let policy = MaintenancePolicy {
+                max_attempts,
+                follow_up_interval_days: Some(follow_up_days),
+                auto_requeue_rechecks: !no_auto_requeue,
+            };
+            let report = vault.run_lifecycle_maintenance(Utc::now(), &policy)?;
+            println!("Lifecycle Maintenance Complete:");
+            println!("  Marked Overdue:         {}", report.marked_overdue.len());
+            println!(
+                "  Marked Non-Compliant:   {}",
+                report.marked_non_compliant.len()
+            );
+            println!(
+                "  Marked Recheck Due:     {}",
+                report.marked_recheck_due.len()
+            );
+            println!(
+                "  Requeued from Recheck:  {}",
+                report.requeued_from_recheck.len()
+            );
+            println!("  Total Changes:          {}", report.total_changes());
+            println!("  Pending Due Follow-Ups: {}", report.due_followups);
+            println!("  Pending Queued:         {}", report.due_queued);
+        }
+
+        Commands::Daemon(args) => {
+            let DaemonArgs {
+                poll_interval_mins,
+                auto_dispatch,
+                max_batch,
+                max_attempts,
+                follow_up_days,
+                no_auto_requeue,
+                once,
+                llm_url,
+                llm_model,
+                llm_api_key,
+            } = *args;
+            let mut vault = open_vault(
+                &cli.vault,
+                cli.passphrase.as_deref(),
+                cli.passphrase_file.as_deref(),
+            )?;
+            let llm_fallback: Option<Arc<dyn ReplyClassifier>> =
+                match llm_url.filter(|u| !u.trim().is_empty()) {
+                    Some(url) => {
+                        let mut cfg = LlmConfig::ollama(url, llm_model);
+                        cfg.api_key = llm_api_key;
+                        Some(Arc::new(OpenAiCompatibleClassifier::new(cfg)?))
+                    }
+                    None => None,
+                };
+            let sched_cfg = SchedulerConfig {
+                poll_interval_secs: poll_interval_mins.max(1) * 60,
+                auto_dispatch_live: auto_dispatch,
+                dispatch_max_batch_per_profile: max_batch,
+                maintenance_policy: MaintenancePolicy {
+                    max_attempts,
+                    follow_up_interval_days: Some(follow_up_days),
+                    auto_requeue_rechecks: !no_auto_requeue,
+                },
+                ..Default::default()
+            };
+            let imap = Arc::new(GmailImapSource);
+            let transport = Arc::new(GmailSmtpTransport);
+
+            loop {
+                let report = run_scheduler_tick(
+                    &mut vault,
+                    imap.clone(),
+                    transport.clone(),
+                    llm_fallback.clone(),
+                    &sched_cfg,
+                    Utc::now(),
+                )
+                .await?;
+                println!(
+                    "[{}] tick complete: overdue={}, non_compliant={}, recheck_due={}, requeued={}, mailboxes_polled={}, poll_errors={}, profiles_dispatched={}, dispatch_errors={}",
+                    report.ran_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                    report.maintenance.marked_overdue.len(),
+                    report.maintenance.marked_non_compliant.len(),
+                    report.maintenance.marked_recheck_due.len(),
+                    report.maintenance.requeued_from_recheck.len(),
+                    report.poll_reports.len(),
+                    report.poll_errors.len(),
+                    report.dispatch_reports.len(),
+                    report.dispatch_errors.len(),
+                );
+                if once {
+                    break;
+                }
+                let sleep = tokio::time::sleep(Duration::from_secs(sched_cfg.poll_interval_secs));
+                tokio::select! {
+                    _ = sleep => {},
+                    _ = daemon_shutdown_signal() => {
+                        println!("Shutdown signal received; exiting daemon.");
+                        break;
+                    }
+                }
+            }
+        }
+
         Commands::Serve(args) => {
             let ServeArgs {
                 bind,
                 starter_dir,
                 session_timeout_mins,
                 secure_cookies,
+                poll_interval_mins,
+                auto_dispatch,
+                no_scheduler,
+                max_attempts,
+                follow_up_days,
                 llm_url,
                 llm_model,
                 llm_api_key,
@@ -921,6 +1163,39 @@ async fn main() -> Result<()> {
                 cfg.api_key = llm_api_key;
                 cfg
             });
+            let scheduler = if no_scheduler {
+                None
+            } else {
+                Some(SchedulerConfig {
+                    poll_interval_secs: poll_interval_mins.max(1) * 60,
+                    auto_dispatch_live: auto_dispatch,
+                    maintenance_policy: MaintenancePolicy {
+                        max_attempts,
+                        follow_up_interval_days: Some(follow_up_days),
+                        auto_requeue_rechecks: true,
+                    },
+                    ..Default::default()
+                })
+            };
+
+            let initial_vault = if cli.vault.exists() {
+                match resolve_non_interactive_passphrase(
+                    cli.passphrase.as_deref(),
+                    cli.passphrase_file.as_deref(),
+                )? {
+                    Some(pass) => {
+                        let v = Vault::open(&cli.vault, &pass).with_context(|| {
+                            format!("failed to unlock vault at {}", cli.vault.display())
+                        })?;
+                        tracing::info!("pre-unlocked vault from non-interactive credential for background scheduler");
+                        Some(v)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
             let config = WebConfig {
                 vault_path: cli.vault,
                 bind_addr: bind,
@@ -928,10 +1203,36 @@ async fn main() -> Result<()> {
                 session_timeout_secs: session_timeout_mins.max(1) * 60,
                 secure_cookies,
                 llm_config,
+                scheduler,
             };
-            enkryptos_web::serve(config).await?;
+            enkryptos_web::serve_with_initial_vault(config, initial_vault).await?;
         }
     }
 
     Ok(())
 }
+
+async fn daemon_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
