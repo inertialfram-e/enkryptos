@@ -1,0 +1,18 @@
+id: epsilon
+name: Epsilon Data Management
+domain: epsilon.com
+tier: 2
+category: marketing_aggregator
+channels:
+  - type: email
+    address: privacy@epsilon.com
+  - type: web_form
+    url: https://www.epsilon.com/us/privacy-policy/opt-out
+required_fields:
+  initial: [full_name, email, state]
+  verification: [city, postal_code]
+verification_methods: [email_link]
+honors_non_statutory_us: true
+expected_sla_days: 45
+recheck_days: 180
+sources: [curated_starter, ca_cppa_registry]

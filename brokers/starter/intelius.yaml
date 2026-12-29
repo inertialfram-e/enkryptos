@@ -1,0 +1,20 @@
+id: intelius
+name: Intelius (PeopleConnect)
+domain: intelius.com
+tier: 1
+category: people_search
+channels:
+  - type: web_form
+    url: https://suppression.peopleconnect.us/login
+    notes: PeopleConnect Suppression Center covers Intelius, InstantCheckmate, TruthFinder, and US Search in one opt-out.
+  - type: email
+    address: privacy@peopleconnect.us
+required_fields:
+  initial: [full_name, email, state]
+  verification: [birth_year]
+verification_methods: [profile_lookup, email_link]
+honors_non_statutory_us: true
+expected_sla_days: 14
+recheck_days: 90
+sources: [curated_starter]
+notes: Single suppression covers multiple PeopleConnect brands.

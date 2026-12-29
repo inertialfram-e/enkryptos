@@ -1,0 +1,19 @@
+[package]
+name = "enkryptos-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+description = "Core domain models, request state machine, and pluggable ReplyClassifier trait for Enkryptos"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

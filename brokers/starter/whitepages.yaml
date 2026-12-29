@@ -1,0 +1,19 @@
+id: whitepages
+name: Whitepages
+domain: whitepages.com
+tier: 1
+category: people_search
+channels:
+  - type: web_form
+    url: https://www.whitepages.com/suppression-requests
+    notes: Paste profile URL and complete automated phone verification or support form.
+  - type: email
+    address: privacy@whitepages.com
+required_fields:
+  initial: [listing_url]
+  verification: [phone]
+verification_methods: [profile_lookup, sms_or_call]
+honors_non_statutory_us: true
+expected_sla_days: 7
+recheck_days: 90
+sources: [curated_starter]

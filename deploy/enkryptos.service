@@ -1,0 +1,35 @@
+[Unit]
+Description=Enkryptos Local-First Data Broker Removal Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=enkryptos
+Group=enkryptos
+WorkingDirectory=/var/lib/enkryptos
+
+# Future Milestones 4/5 will run `serve` here; adjust bind address for LAN / Tailscale
+ExecStart=/usr/local/bin/enkryptos status --vault /var/lib/enkryptos/vault.db
+Restart=on-failure
+RestartSec=10
+
+# Passphrase can be supplied via systemd-creds in Proxmox LXC:
+#   systemd-ask-password -n | systemd-creds encrypt --name=vault-passphrase - /etc/credstore.encrypted/enkryptos.passphrase
+# LoadCredentialEncrypted=vault-passphrase:/etc/credstore.encrypted/enkryptos.passphrase
+
+# Hardening for unprivileged Proxmox LXC
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/enkryptos
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

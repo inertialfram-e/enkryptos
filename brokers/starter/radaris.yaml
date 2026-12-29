@@ -1,0 +1,19 @@
+id: radaris
+name: Radaris
+domain: radaris.com
+tier: 1
+category: people_search
+channels:
+  - type: web_form
+    url: https://radaris.com/control/privacy
+    notes: Search profile, submit removal request, confirm via email.
+  - type: email
+    address: customer-service@radaris.com
+required_fields:
+  initial: [listing_url, full_name, email]
+  verification: []
+verification_methods: [profile_lookup, captcha, email_link]
+honors_non_statutory_us: true
+expected_sla_days: 14
+recheck_days: 90
+sources: [curated_starter]

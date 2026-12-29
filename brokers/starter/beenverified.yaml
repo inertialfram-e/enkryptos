@@ -1,0 +1,19 @@
+id: beenverified
+name: BeenVerified
+domain: beenverified.com
+tier: 1
+category: people_search
+channels:
+  - type: web_form
+    url: https://www.beenverified.com/app/optout/search
+    notes: Search your record, select it, enter your privacy email, and click the confirmation link.
+  - type: email
+    address: privacy@beenverified.com
+required_fields:
+  initial: [full_name, state, email]
+  verification: []
+verification_methods: [profile_lookup, captcha, email_link]
+honors_non_statutory_us: true
+expected_sla_days: 14
+recheck_days: 90
+sources: [curated_starter]

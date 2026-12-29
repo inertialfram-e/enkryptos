@@ -1,0 +1,18 @@
+id: liveramp
+name: LiveRamp
+domain: liveramp.com
+tier: 2
+category: marketing_aggregator
+channels:
+  - type: email
+    address: privacy@liveramp.com
+  - type: web_form
+    url: https://yourprivacychoices.liveramp.com/
+required_fields:
+  initial: [full_name, email, state]
+  verification: [postal_code]
+verification_methods: [email_link]
+honors_non_statutory_us: true
+expected_sla_days: 45
+recheck_days: 180
+sources: [curated_starter, ca_cppa_registry]

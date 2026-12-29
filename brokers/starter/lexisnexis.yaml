@@ -1,0 +1,19 @@
+id: lexisnexis
+name: LexisNexis Risk Solutions
+domain: lexisnexis.com
+tier: 2
+category: background_check
+channels:
+  - type: web_form
+    url: https://optout.lexisnexis.com/
+  - type: email
+    address: privacy.information@lexisnexis.com
+required_fields:
+  initial: [full_name, email, state]
+  verification: [street_address, city, postal_code]
+verification_methods: [email_link]
+honors_non_statutory_us: true
+expected_sla_days: 45
+recheck_days: 180
+sources: [curated_starter, ca_cppa_registry]
+notes: Major upstream US public-records aggregator; web opt-out portal is usually fastest.

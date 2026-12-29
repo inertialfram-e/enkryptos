@@ -1,0 +1,25 @@
+[package]
+name = "enkryptos-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+description = "CLI entrypoint for Enkryptos local-first data-broker removal tool"
+
+[[bin]]
+name = "enkryptos"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+enkryptos-core.workspace = true
+enkryptos-registry.workspace = true
+enkryptos-vault.workspace = true
+rpassword.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

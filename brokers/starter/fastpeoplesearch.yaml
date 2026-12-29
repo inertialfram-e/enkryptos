@@ -1,0 +1,17 @@
+id: fastpeoplesearch
+name: FastPeopleSearch
+domain: fastpeoplesearch.com
+tier: 1
+category: people_search
+channels:
+  - type: web_form
+    url: https://www.fastpeoplesearch.com/removal
+    notes: Enter email, solve CAPTCHA, find record, and confirm via email link.
+required_fields:
+  initial: [full_name, state, email]
+  verification: []
+verification_methods: [profile_lookup, captcha, email_link]
+honors_non_statutory_us: true
+expected_sla_days: 7
+recheck_days: 90
+sources: [curated_starter]

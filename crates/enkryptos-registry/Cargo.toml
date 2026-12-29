@@ -1,0 +1,18 @@
+[package]
+name = "enkryptos-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+description = "Declarative YAML broker registry loader, validator, and state CSV importer for Enkryptos"
+
+[dependencies]
+csv.workspace = true
+enkryptos-core.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,18 @@
+id: data-axle
+name: Data Axle (Infogroup)
+domain: data-axle.com
+tier: 2
+category: marketing_aggregator
+channels:
+  - type: email
+    address: privacyteam@data-axle.com
+  - type: web_form
+    url: https://www.data-axle.com/privacy-policy/opt-out-of-data-axle-databases/
+required_fields:
+  initial: [full_name, email, state]
+  verification: [street_address, postal_code]
+verification_methods: [email_link]
+honors_non_statutory_us: true
+expected_sla_days: 45
+recheck_days: 180
+sources: [curated_starter, ca_cppa_registry]

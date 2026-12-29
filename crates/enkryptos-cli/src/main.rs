@@ -1,0 +1,507 @@
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use enkryptos_core::{
+    Address, IncomingReply, Jurisdiction, MailboxConfig, PiiRedactor, Profile, ReplyClassifier,
+    RequestStatus, RuleBasedClassifier, Tier, federal_opt_out_checklist,
+};
+use enkryptos_registry::{import_ca_cppa_csv, load_brokers_from_dir};
+use enkryptos_vault::Vault;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(
+    name = "enkryptos",
+    version,
+    about = "Enkryptōs — Local-first, family-ready data-broker removal tool"
+)]
+struct Cli {
+    /// Path to encrypted SQLCipher vault file.
+    #[arg(long, global = true, default_value = "./vault/enkryptos.db")]
+    vault: PathBuf,
+
+    /// Optional env var holding the vault passphrase (for headless/CI/systemd-creds use).
+    #[arg(long, global = true, env = "ENKRYPTOS_PASSPHRASE", hide_env_values = true)]
+    passphrase: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize or inspect the encrypted SQLCipher vault.
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+    /// Manage family member identity profiles inside the encrypted vault.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Manage Gmail / SMTP+IMAP mailboxes stored encrypted in the vault.
+    Mailbox {
+        #[command(subcommand)]
+        action: MailboxAction,
+    },
+    /// Load, validate, or import declarative broker registries.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
+    /// Queue and manage per-broker deletion/opt-out requests.
+    Request {
+        #[command(subcommand)]
+        action: RequestAction,
+    },
+    /// Test the offline rule-based reply classifier & PII redactor on sample text.
+    ClassifyTest {
+        #[arg(long, default_value = "privacy@examplebroker.com")]
+        from: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        body: String,
+    },
+    /// Show the high-impact US federal & industry opt-out checklist.
+    Checklist,
+    /// Show overall vault & removal status summary.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Create a new SQLCipher-encrypted vault protected by Argon2id.
+    Init,
+    /// Show recent audit events recorded in the vault.
+    Audit {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(clap::Args)]
+struct ProfileAddArgs {
+    #[arg(long)]
+    full_name: String,
+    #[arg(long)]
+    email: Vec<String>,
+    #[arg(long)]
+    phone: Vec<String>,
+    #[arg(long)]
+    alias: Vec<String>,
+    #[arg(long)]
+    street: Option<String>,
+    #[arg(long)]
+    city: String,
+    #[arg(long, default_value = "NY")]
+    state: String,
+    #[arg(long)]
+    postal_code: String,
+    #[arg(long, default_value = "US-NY")]
+    jurisdiction: String,
+    /// Mark profile as under 18 (activates NY Child Data Protection Act GBL Art. 39-FF template).
+    #[arg(long, default_value_t = false)]
+    minor: bool,
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Add a family member profile (defaults to US-NY jurisdiction).
+    Add(Box<ProfileAddArgs>),
+    /// List stored family profiles (minimal summary; full PII stays in vault).
+    List,
+}
+
+#[derive(Subcommand)]
+enum MailboxAction {
+    /// Add a Gmail account using a 2FA App Password (stored encrypted inside SQLCipher).
+    AddGmail {
+        #[arg(long, default_value = "Family Gmail")]
+        label: String,
+        #[arg(long)]
+        email: String,
+        /// App Password via env var or prompted interactively if omitted.
+        #[arg(long, env = "ENKRYPTOS_GMAIL_APP_PASSWORD", hide_env_values = true)]
+        app_password: Option<String>,
+        /// Conservative daily cap to protect Gmail sender reputation (1..=100).
+        #[arg(long, default_value_t = 20)]
+        daily_limit: u16,
+    },
+    /// List configured mailboxes (secrets redacted).
+    List,
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// Validate all YAML broker files in a directory without touching any vault.
+    Validate {
+        #[arg(long, default_value = "./brokers/starter")]
+        dir: PathBuf,
+    },
+    /// Load and upsert YAML broker files from a directory into the vault.
+    ImportDir {
+        #[arg(long, default_value = "./brokers/starter")]
+        dir: PathBuf,
+    },
+    /// Import registered data brokers from an official California CPPA CSV export.
+    ImportCaCsv {
+        #[arg(long)]
+        csv: PathBuf,
+    },
+    /// List brokers currently stored in the vault.
+    List {
+        #[arg(long)]
+        tier: Option<u8>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RequestAction {
+    /// Queue requests for a profile across all brokers in a given tier (1, 2, or 3).
+    Queue {
+        /// Profile UUID (if omitted and only 1 profile exists, selects it automatically).
+        #[arg(long)]
+        profile_id: Option<Uuid>,
+        #[arg(long, default_value_t = 1)]
+        tier: u8,
+    },
+    /// List tracked requests and their current lifecycle state.
+    List {
+        #[arg(long)]
+        profile_id: Option<Uuid>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Manually transition a request by its reference code (e.g., ENK-A1B2C3D4).
+    Transition {
+        #[arg(long)]
+        reference: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+fn read_passphrase(provided: Option<&str>, confirm: bool) -> Result<Zeroizing<String>> {
+    if let Some(p) = provided {
+        if p.is_empty() {
+            bail!("passphrase cannot be empty");
+        }
+        return Ok(Zeroizing::new(p.to_string()));
+    }
+    let first = Zeroizing::new(rpassword::prompt_password("Vault passphrase: ")?);
+    if first.is_empty() {
+        bail!("passphrase cannot be empty");
+    }
+    if confirm {
+        let second = Zeroizing::new(rpassword::prompt_password("Confirm passphrase: ")?);
+        if *first != *second {
+            bail!("passphrases do not match");
+        }
+    }
+    Ok(first)
+}
+
+fn open_vault(path: &Path, passphrase: Option<&str>) -> Result<Vault> {
+    let pass = read_passphrase(passphrase, false)?;
+    Vault::open(path, &pass).with_context(|| format!("failed to unlock vault at {}", path.display()))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Vault { action } => match action {
+            VaultAction::Init => {
+                let pass = read_passphrase(cli.passphrase.as_deref(), true)?;
+                let _vault = Vault::init(&cli.vault, &pass)?;
+                println!("Initialized encrypted SQLCipher vault at {}", cli.vault.display());
+            }
+            VaultAction::Audit { limit } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                for ev in vault.recent_audit_events(limit)? {
+                    println!(
+                        "[{}] {:<20} {:<14} {}",
+                        ev.created_at.format("%Y-%m-%d %H:%M:%S"),
+                        ev.event_type,
+                        ev.entity_id.as_deref().unwrap_or("-"),
+                        ev.detail
+                    );
+                }
+            }
+        },
+
+        Commands::Profile { action } => match action {
+            ProfileAction::Add(args) => {
+                let ProfileAddArgs {
+                    full_name,
+                    email,
+                    phone,
+                    alias,
+                    street,
+                    city,
+                    state,
+                    postal_code,
+                    jurisdiction,
+                    minor,
+                } = *args;
+                if email.is_empty() {
+                    bail!("at least one --email is required");
+                }
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let jur = Jurisdiction::from_code(&jurisdiction);
+                let now = Utc::now();
+                let profile = Profile {
+                    id: Uuid::new_v4(),
+                    full_name,
+                    aliases: alias,
+                    emails: email,
+                    phones: phone,
+                    addresses: vec![Address {
+                        street,
+                        city,
+                        state,
+                        postal_code,
+                        country: "US".into(),
+                        is_current: true,
+                    }],
+                    jurisdiction: jur.clone(),
+                    is_minor: minor,
+                    default_mailbox_id: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                vault.upsert_profile(&profile)?;
+                println!(
+                    "Saved profile {} (jurisdiction={}, template={})",
+                    profile.id,
+                    jur,
+                    jur.default_template_key(minor)
+                );
+            }
+            ProfileAction::List => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let profiles = vault.list_profiles()?;
+                if profiles.is_empty() {
+                    println!("No family profiles stored yet.");
+                } else {
+                    for p in profiles {
+                        println!(
+                            "{} | {} | {} | minor={} | template={}",
+                            p.id,
+                            p.full_name,
+                            p.jurisdiction,
+                            p.is_minor,
+                            p.jurisdiction.default_template_key(p.is_minor)
+                        );
+                    }
+                }
+            }
+        },
+
+        Commands::Mailbox { action } => match action {
+            MailboxAction::AddGmail {
+                label,
+                email,
+                app_password,
+                daily_limit,
+            } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let secret = match app_password {
+                    Some(s) if !s.is_empty() => Zeroizing::new(s),
+                    _ => Zeroizing::new(rpassword::prompt_password("Gmail App Password: ")?),
+                };
+                if secret.trim().is_empty() {
+                    bail!("Gmail App Password cannot be empty");
+                }
+                let mailbox = MailboxConfig::gmail_app_password(
+                    label,
+                    email,
+                    secret.trim().to_string(),
+                    daily_limit,
+                );
+                vault.upsert_mailbox(&mailbox)?;
+                println!(
+                    "Saved encrypted Gmail mailbox {} (`{}`) with daily cap {}",
+                    mailbox.id, mailbox.label, mailbox.daily_send_limit
+                );
+            }
+            MailboxAction::List => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let boxes = vault.list_mailboxes()?;
+                if boxes.is_empty() {
+                    println!("No mailboxes configured yet.");
+                } else {
+                    for b in boxes {
+                        println!(
+                            "{} | {} | {} | {}:{} | cap={}/day",
+                            b.id, b.label, b.email_address, b.smtp_host, b.smtp_port, b.daily_send_limit
+                        );
+                    }
+                }
+            }
+        },
+
+        Commands::Registry { action } => match action {
+            RegistryAction::Validate { dir } => {
+                let brokers = load_brokers_from_dir(&dir)?;
+                println!("Validated {} broker YAML file(s) in {}.", brokers.len(), dir.display());
+            }
+            RegistryAction::ImportDir { dir } => {
+                let brokers = load_brokers_from_dir(&dir)?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let count = vault.upsert_brokers(&brokers)?;
+                println!("Imported {count} broker(s) from {} into vault.", dir.display());
+            }
+            RegistryAction::ImportCaCsv { csv } => {
+                let brokers = import_ca_cppa_csv(&csv)?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let count = vault.upsert_brokers(&brokers)?;
+                println!(
+                    "Imported {count} registered broker(s) from California CPPA CSV {}.",
+                    csv.display()
+                );
+            }
+            RegistryAction::List { tier } => {
+                let tier_filter = tier.map(Tier::try_from).transpose().map_err(anyhow::Error::msg)?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let brokers = vault.list_brokers(tier_filter)?;
+                for b in brokers {
+                    let ch = b
+                        .primary_email()
+                        .or_else(|| b.primary_web_form())
+                        .unwrap_or("-");
+                    println!(
+                        "T{} | {:<22} | {:<28} | {}",
+                        u8::from(b.tier),
+                        b.id,
+                        b.name,
+                        ch
+                    );
+                }
+            }
+        },
+
+        Commands::Request { action } => match action {
+            RequestAction::Queue { profile_id, tier } => {
+                let tier_enum = Tier::try_from(tier).map_err(anyhow::Error::msg)?;
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let pid = match profile_id {
+                    Some(id) => id,
+                    None => {
+                        let profiles = vault.list_profiles()?;
+                        if profiles.len() == 1 {
+                            profiles[0].id
+                        } else {
+                            bail!(
+                                "specify --profile-id (found {} profiles in vault)",
+                                profiles.len()
+                            );
+                        }
+                    }
+                };
+                let added = vault.queue_requests_for_tier(pid, tier_enum)?;
+                println!("Queued {added} new Tier-{tier} request(s) for profile {pid}.");
+            }
+            RequestAction::List { profile_id, status } => {
+                let st_filter = match status {
+                    Some(ref s) => Some(
+                        RequestStatus::parse_str(s)
+                            .ok_or_else(|| anyhow::anyhow!("unknown status `{s}`"))?,
+                    ),
+                    None => None,
+                };
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let reqs = vault.list_requests(profile_id, st_filter)?;
+                if reqs.is_empty() {
+                    println!("No matching requests.");
+                } else {
+                    for r in reqs {
+                        println!(
+                            "{} | {:<22} | {:<22} | attempts={}",
+                            r.reference_code, r.broker_id, r.status, r.attempt_count
+                        );
+                    }
+                }
+            }
+            RequestAction::Transition {
+                reference,
+                status,
+                note,
+            } => {
+                let next = RequestStatus::parse_str(&status)
+                    .ok_or_else(|| anyhow::anyhow!("unknown status `{status}`"))?;
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let updated = vault.transition_request_by_ref(&reference, next, note)?;
+                println!(
+                    "Updated {} ({}) -> {}",
+                    updated.reference_code, updated.broker_id, updated.status
+                );
+            }
+        },
+
+        Commands::ClassifyTest {
+            from,
+            subject,
+            body,
+        } => {
+            let clf = RuleBasedClassifier;
+            let reply = IncomingReply {
+                from,
+                subject,
+                body_text: body.clone(),
+                headers_summary: None,
+            };
+            let result = clf.classify(&reply).await?;
+            let scrubbed = PiiRedactor::new().scrub(&body);
+            println!("Classifier:     {}", result.classifier_name);
+            println!("Classification: {:?}", result.classification);
+            println!("Confidence:     {:.2}", result.confidence);
+            println!("Ref Code:       {:?}", result.reference_code);
+            println!("Links:          {:?}", result.extracted_links);
+            println!("Summary:        {}", result.summary);
+            println!("LLM-Safe Text:  {}", scrubbed);
+        }
+
+        Commands::Checklist => {
+            println!("High-Impact US Federal & Industry Opt-Out Checklist:\n");
+            for item in federal_opt_out_checklist() {
+                println!("- {}", item.name);
+                println!("  URL:       {}", item.url);
+                println!("  Scope:     {}", item.scope);
+                println!("  Frequency: {}\n", item.frequency);
+            }
+        }
+
+        Commands::Status => {
+            let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+            let stats = vault.stats()?;
+            println!("Enkryptōs Vault Summary ({}):", cli.vault.display());
+            println!("  Family Profiles: {}", stats.profile_count);
+            println!("  Mailboxes:       {}", stats.mailbox_count);
+            println!("  Brokers Loaded:  {}", stats.broker_count);
+            if stats.request_counts_by_status.is_empty() {
+                println!("  Requests:        0");
+            } else {
+                println!("  Requests by Status:");
+                for (st, cnt) in stats.request_counts_by_status {
+                    println!("    - {:<24} {}", st, cnt);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

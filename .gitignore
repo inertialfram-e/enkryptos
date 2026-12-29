@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Never commit local encrypted vaults, salts, backups, or secrets
+*.db
+*.db-wal
+*.db-shm
+*.salt
+*.eml
+.env
+.env.*
+/vault/
+/data/
+/local/
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
