@@ -17,6 +17,13 @@ use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod imap;
+
+pub use imap::{
+    GmailImapSource, ImapFetchBatch, ImapSource, ParsedInboundEmail, PollItemSummary, PollOptions,
+    PollReport, RawImapMessage, ReplySyncEngine, parse_raw_email,
+};
+
 #[derive(Debug, Error)]
 pub enum MailError {
     #[error("vault error: {0}")]
@@ -29,10 +36,16 @@ pub enum MailError {
     MessageBuild(String),
     #[error("SMTP transport error: {0}")]
     Smtp(String),
+    #[error("IMAP transport error: {0}")]
+    Imap(String),
+    #[error("classifier error: {0}")]
+    Classifier(#[from] enkryptos_core::ClassifierError),
     #[error("unsupported mailbox auth mechanism: {0}")]
     UnsupportedAuth(String),
     #[error("no mailbox configured or assigned to profile {0}")]
     NoMailboxAssigned(Uuid),
+    #[error("mailbox not found: {0}")]
+    MailboxNotFound(Uuid),
     #[error("profile not found: {0}")]
     ProfileNotFound(Uuid),
     #[error("I/O error writing dry-run preview: {0}")]

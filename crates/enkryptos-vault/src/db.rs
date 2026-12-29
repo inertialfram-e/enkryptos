@@ -59,12 +59,47 @@ pub struct SentMessage {
     pub sent_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImapCursor {
+    pub mailbox_id: Uuid,
+    pub folder: String,
+    pub uidvalidity: u32,
+    pub last_uid: u32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceivedReply {
+    pub id: Uuid,
+    pub mailbox_id: Uuid,
+    pub imap_uid: u32,
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub from_address: String,
+    pub to_address: Option<String>,
+    pub subject: String,
+    pub body_text: String,
+    /// Full RFC 5322 inbound email stored encrypted inside SQLCipher.
+    pub raw_eml: String,
+    pub matched_request_id: Option<Uuid>,
+    pub matched_reference_code: Option<String>,
+    pub matched_broker_id: Option<String>,
+    pub classification: String,
+    pub confidence: f32,
+    pub classifier_name: String,
+    pub extracted_links: Vec<String>,
+    pub summary: String,
+    pub received_at: DateTime<Utc>,
+    pub processed_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultStats {
     pub profile_count: usize,
     pub mailbox_count: usize,
     pub broker_count: usize,
     pub sent_message_count: usize,
+    pub received_reply_count: usize,
     pub request_counts_by_status: BTreeMap<String, usize>,
 }
 
@@ -150,6 +185,42 @@ CREATE TABLE IF NOT EXISTS sent_messages (
     FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS imap_cursors (
+    mailbox_id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    last_uid INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(mailbox_id, folder),
+    FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS received_replies (
+    id TEXT PRIMARY KEY,
+    mailbox_id TEXT NOT NULL,
+    imap_uid INTEGER NOT NULL,
+    message_id TEXT,
+    in_reply_to TEXT,
+    from_address TEXT NOT NULL,
+    to_address TEXT,
+    subject TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    raw_eml TEXT NOT NULL,
+    matched_request_id TEXT,
+    matched_reference_code TEXT,
+    matched_broker_id TEXT,
+    classification TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    classifier_name TEXT NOT NULL,
+    extracted_links_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    UNIQUE(mailbox_id, imap_uid),
+    FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE,
+    FOREIGN KEY(matched_request_id) REFERENCES removal_requests(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_requests_profile_status
     ON removal_requests(profile_id, status);
 CREATE INDEX IF NOT EXISTS idx_requests_reference
@@ -158,6 +229,10 @@ CREATE INDEX IF NOT EXISTS idx_sent_messages_mailbox_time
     ON sent_messages(mailbox_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_sent_messages_request
     ON sent_messages(request_id);
+CREATE INDEX IF NOT EXISTS idx_received_replies_classification
+    ON received_replies(classification, received_at);
+CREATE INDEX IF NOT EXISTS idx_received_replies_request
+    ON received_replies(matched_request_id);
 "#;
 
 impl Vault {
@@ -179,7 +254,7 @@ impl Vault {
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', '2')",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '3')",
             [],
         )?;
 
@@ -213,11 +288,11 @@ impl Vault {
         );
         match version {
             Ok(ver) => {
-                if ver != "2" {
-                    // Idempotently ensure newer tables & indexes exist when upgrading v1 vaults.
+                if ver != "3" {
+                    // Idempotently ensure newer tables & indexes exist when upgrading v1/v2 vaults.
                     conn.execute_batch(SCHEMA_SQL)?;
                     conn.execute(
-                        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+                        "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
                         [],
                     )?;
                 }
@@ -761,6 +836,320 @@ impl Vault {
         }
     }
 
+    // --- IMAP Cursors & Received Replies ---
+
+    pub fn get_imap_cursor(
+        &self,
+        mailbox_id: Uuid,
+        folder: &str,
+    ) -> Result<Option<ImapCursor>, VaultError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT uidvalidity, last_uid, updated_at FROM imap_cursors
+                 WHERE mailbox_id = ?1 AND folder = ?2",
+                params![mailbox_id.to_string(), folder],
+                |r| {
+                    let ts: String = r.get(2)?;
+                    let updated_at = DateTime::parse_from_rfc3339(&ts)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    Ok(ImapCursor {
+                        mailbox_id,
+                        folder: folder.to_string(),
+                        uidvalidity: r.get(0)?,
+                        last_uid: r.get(1)?,
+                        updated_at,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_imap_cursor(&self, cursor: &ImapCursor) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO imap_cursors (mailbox_id, folder, uidvalidity, last_uid, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(mailbox_id, folder) DO UPDATE SET
+               uidvalidity = excluded.uidvalidity,
+               last_uid = excluded.last_uid,
+               updated_at = excluded.updated_at",
+            params![
+                cursor.mailbox_id.to_string(),
+                cursor.folder,
+                cursor.uidvalidity,
+                cursor.last_uid,
+                cursor.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_received_reply_uid(
+        &self,
+        mailbox_id: Uuid,
+        imap_uid: u32,
+    ) -> Result<bool, VaultError> {
+        let exists: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM received_replies WHERE mailbox_id = ?1 AND imap_uid = ?2",
+                params![mailbox_id.to_string(), imap_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn find_request_by_reference(
+        &self,
+        reference_code: &str,
+    ) -> Result<Option<RemovalRequest>, VaultError> {
+        self.conn
+            .query_row(
+                "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                        last_sent_at, next_action_at, notes, created_at, updated_at
+                 FROM removal_requests WHERE reference_code = ?1",
+                params![reference_code],
+                Self::row_to_request,
+            )
+            .optional()
+            .map_err(VaultError::Db)
+    }
+
+    /// Match an inbound `In-Reply-To` or `References` Message-ID against archived `sent_messages`.
+    pub fn find_request_by_sent_message_id(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<RemovalRequest>, VaultError> {
+        let normalized = message_id.trim();
+        let bracketed = if normalized.starts_with('<') {
+            normalized.to_string()
+        } else {
+            format!("<{normalized}>")
+        };
+        self.conn
+            .query_row(
+                "SELECT r.id, r.profile_id, r.broker_id, r.reference_code, r.status, r.attempt_count,
+                        r.last_sent_at, r.next_action_at, r.notes, r.created_at, r.updated_at
+                 FROM sent_messages m
+                 JOIN removal_requests r ON r.id = m.request_id
+                 WHERE m.message_id = ?1 OR m.message_id = ?2
+                 ORDER BY m.sent_at DESC LIMIT 1",
+                params![normalized, bracketed],
+                Self::row_to_request,
+            )
+            .optional()
+            .map_err(VaultError::Db)
+    }
+
+    /// Match a Gmail plus-addressed broker tag (e.g., `acxiom` from `user+enk-acxiom@gmail.com`)
+    /// or a broker domain against the most recently updated request for that broker.
+    pub fn find_request_by_broker_id_or_domain(
+        &self,
+        broker_id: Option<&str>,
+        sender_domain: Option<&str>,
+    ) -> Result<Option<RemovalRequest>, VaultError> {
+        if let Some(bid) = broker_id {
+            let found = self
+                .conn
+                .query_row(
+                    "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                            last_sent_at, next_action_at, notes, created_at, updated_at
+                     FROM removal_requests
+                     WHERE broker_id = ?1
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![bid],
+                    Self::row_to_request,
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        if let Some(domain) = sender_domain {
+            let dom_lower = domain.trim().to_ascii_lowercase();
+            let found = self
+                .conn
+                .query_row(
+                    "SELECT r.id, r.profile_id, r.broker_id, r.reference_code, r.status, r.attempt_count,
+                            r.last_sent_at, r.next_action_at, r.notes, r.created_at, r.updated_at
+                     FROM removal_requests r
+                     JOIN brokers b ON b.id = r.broker_id
+                     WHERE lower(b.domain) = ?1
+                     ORDER BY r.updated_at DESC LIMIT 1",
+                    params![dom_lower],
+                    Self::row_to_request,
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Store an encrypted inbound reply and optionally transition the matched request status.
+    /// Returns `Ok(true)` if a request state transition was applied.
+    pub fn record_received_reply(
+        &mut self,
+        reply: &ReceivedReply,
+        auto_apply_status: Option<RequestStatus>,
+    ) -> Result<bool, VaultError> {
+        let links_json = serde_json::to_string(&reply.extracted_links)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO received_replies
+             (id, mailbox_id, imap_uid, message_id, in_reply_to, from_address, to_address,
+              subject, body_text, raw_eml, matched_request_id, matched_reference_code,
+              matched_broker_id, classification, confidence, classifier_name,
+              extracted_links_json, summary, received_at, processed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            params![
+                reply.id.to_string(),
+                reply.mailbox_id.to_string(),
+                reply.imap_uid,
+                reply.message_id,
+                reply.in_reply_to,
+                reply.from_address,
+                reply.to_address,
+                reply.subject,
+                reply.body_text,
+                reply.raw_eml,
+                reply.matched_request_id.map(|u| u.to_string()),
+                reply.matched_reference_code,
+                reply.matched_broker_id,
+                reply.classification,
+                reply.confidence,
+                reply.classifier_name,
+                links_json,
+                reply.summary,
+                reply.received_at.to_rfc3339(),
+                reply.processed_at.to_rfc3339(),
+            ],
+        )?;
+
+        let mut transitioned = false;
+        if let (Some(req_id), Some(next_status)) = (reply.matched_request_id, auto_apply_status) {
+            if let Some(mut req) = tx
+                .query_row(
+                    "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                            last_sent_at, next_action_at, notes, created_at, updated_at
+                     FROM removal_requests WHERE id = ?1",
+                    params![req_id.to_string()],
+                    Self::row_to_request,
+                )
+                .optional()?
+            {
+                let prev = req.status;
+                if prev != next_status
+                    && req
+                        .transition(next_status, Some(reply.summary.clone()))
+                        .is_ok()
+                {
+                    tx.execute(
+                        "UPDATE removal_requests
+                         SET status = ?1, notes = ?2, updated_at = ?3
+                         WHERE id = ?4",
+                        params![
+                            req.status.to_string(),
+                            req.notes,
+                            req.updated_at.to_rfc3339(),
+                            req.id.to_string(),
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO audit_events (event_type, entity_id, detail, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            "reply_auto_transition",
+                            &req.reference_code,
+                            format!(
+                                "{} -> {} via {} (conf={:.2})",
+                                prev, req.status, reply.classifier_name, reply.confidence
+                            ),
+                            Utc::now().to_rfc3339(),
+                        ],
+                    )?;
+                    transitioned = true;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(transitioned)
+    }
+
+    pub fn list_received_replies(
+        &self,
+        classification_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceivedReply>, VaultError> {
+        let parse_dt = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        };
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceivedReply> {
+            let id_s: String = row.get(0)?;
+            let mb_s: String = row.get(1)?;
+            let matched_id: Option<String> = row.get(10)?;
+            let links_json: String = row.get(16)?;
+            let rec_s: String = row.get(18)?;
+            let proc_s: String = row.get(19)?;
+            let extracted_links: Vec<String> =
+                serde_json::from_str(&links_json).unwrap_or_default();
+            Ok(ReceivedReply {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::nil()),
+                mailbox_id: Uuid::parse_str(&mb_s).unwrap_or_else(|_| Uuid::nil()),
+                imap_uid: row.get(2)?,
+                message_id: row.get(3)?,
+                in_reply_to: row.get(4)?,
+                from_address: row.get(5)?,
+                to_address: row.get(6)?,
+                subject: row.get(7)?,
+                body_text: row.get(8)?,
+                raw_eml: row.get(9)?,
+                matched_request_id: matched_id.and_then(|s| Uuid::parse_str(&s).ok()),
+                matched_reference_code: row.get(11)?,
+                matched_broker_id: row.get(12)?,
+                classification: row.get(13)?,
+                confidence: row.get(14)?,
+                classifier_name: row.get(15)?,
+                extracted_links,
+                summary: row.get(17)?,
+                received_at: parse_dt(&rec_s),
+                processed_at: parse_dt(&proc_s),
+            })
+        };
+
+        if let Some(clf) = classification_filter {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, mailbox_id, imap_uid, message_id, in_reply_to, from_address,
+                        to_address, subject, body_text, raw_eml, matched_request_id,
+                        matched_reference_code, matched_broker_id, classification, confidence,
+                        classifier_name, extracted_links_json, summary, received_at, processed_at
+                 FROM received_replies
+                 WHERE classification = ?1
+                 ORDER BY received_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![clf, limit as i64], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, mailbox_id, imap_uid, message_id, in_reply_to, from_address,
+                        to_address, subject, body_text, raw_eml, matched_request_id,
+                        matched_reference_code, matched_broker_id, classification, confidence,
+                        classifier_name, extracted_links_json, summary, received_at, processed_at
+                 FROM received_replies
+                 ORDER BY received_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
+        }
+    }
+
     pub fn stats(&self) -> Result<VaultStats, VaultError> {
         let profile_count: usize = self
             .conn
@@ -774,6 +1163,9 @@ impl Vault {
         let sent_message_count: usize = self
             .conn
             .query_row("SELECT COUNT(*) FROM sent_messages", [], |r| r.get(0))?;
+        let received_reply_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM received_replies", [], |r| r.get(0))?;
 
         let mut stmt = self
             .conn
@@ -790,6 +1182,7 @@ impl Vault {
             mailbox_count,
             broker_count,
             sent_message_count,
+            received_reply_count,
             request_counts_by_status: by_status,
         })
     }

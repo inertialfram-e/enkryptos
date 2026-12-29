@@ -5,11 +5,15 @@ use enkryptos_core::{
     Address, IncomingReply, Jurisdiction, MailboxConfig, PiiRedactor, Profile, ReplyClassifier,
     RequestStatus, RuleBasedClassifier, Tier, federal_opt_out_checklist,
 };
-use enkryptos_mail::{DispatchEngine, DispatchItemOutcome, DispatchOptions};
+use enkryptos_llm::{LlmConfig, OpenAiCompatibleClassifier};
+use enkryptos_mail::{
+    DispatchEngine, DispatchItemOutcome, DispatchOptions, PollOptions, ReplySyncEngine,
+};
 use enkryptos_registry::{import_ca_cppa_csv, load_brokers_from_dir};
 use enkryptos_templates::DisclosureStage;
 use enkryptos_vault::Vault;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -88,6 +92,13 @@ enum Commands {
         #[command(subcommand)]
         action: MessageAction,
     },
+    /// Poll Gmail IMAP for broker replies, classify them (rules + optional local LLM), and update requests.
+    Poll(Box<PollArgs>),
+    /// Inspect synced inbound broker replies and surface verification links.
+    Inbox {
+        #[command(subcommand)]
+        action: InboxAction,
+    },
     /// Test the offline rule-based reply classifier & PII redactor on sample text.
     ClassifyTest {
         #[arg(long, default_value = "privacy@examplebroker.com")]
@@ -101,6 +112,49 @@ enum Commands {
     Checklist,
     /// Show overall vault & removal status summary.
     Status,
+}
+
+#[derive(clap::Args)]
+struct PollArgs {
+    /// Mailbox UUID to poll (polls all configured mailboxes if omitted).
+    #[arg(long)]
+    mailbox_id: Option<Uuid>,
+    /// IMAP folder to poll (defaults to INBOX).
+    #[arg(long, default_value = "INBOX")]
+    folder: String,
+    /// Maximum new messages to fetch per mailbox in this run.
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Minimum confidence required to auto-transition a matched request status.
+    #[arg(long, default_value_t = 0.80)]
+    auto_apply_threshold: f32,
+    /// Optional OpenAI-compatible / Ollama base URL for classifying ambiguous replies (PII scrubbed first).
+    #[arg(long, env = "ENKRYPTOS_LLM_URL")]
+    llm_url: Option<String>,
+    /// Model name to use when `--llm-url` is set (e.g., `llama3.2`, `qwen2.5:7b`).
+    #[arg(long, env = "ENKRYPTOS_LLM_MODEL", default_value = "llama3.2")]
+    llm_model: String,
+    /// Optional Bearer API key for the LLM endpoint (not needed for local Ollama).
+    #[arg(long, env = "ENKRYPTOS_LLM_API_KEY", hide_env_values = true)]
+    llm_api_key: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum InboxAction {
+    /// List received broker replies stored encrypted in the vault.
+    List {
+        /// Filter by classification (e.g., `verification_needed`, `removed`, `needs_human_review`).
+        #[arg(long)]
+        classification: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Show extracted verification/opt-out URLs prominently.
+        #[arg(long, default_value_t = true)]
+        show_links: bool,
+        /// Show full parsed reply text.
+        #[arg(long, default_value_t = false)]
+        show_body: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -667,6 +721,110 @@ async fn main() -> Result<()> {
             }
         },
 
+        Commands::Poll(args) => {
+            let PollArgs {
+                mailbox_id,
+                folder,
+                limit,
+                auto_apply_threshold,
+                llm_url,
+                llm_model,
+                llm_api_key,
+            } = *args;
+            let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+
+            let llm_fallback: Option<Arc<dyn ReplyClassifier>> = match llm_url {
+                Some(url) if !url.trim().is_empty() => {
+                    let mut cfg = LlmConfig::ollama(url, llm_model);
+                    cfg.api_key = llm_api_key;
+                    let clf = OpenAiCompatibleClassifier::new(cfg)?;
+                    Some(Arc::new(clf))
+                }
+                _ => None,
+            };
+
+            let target_ids: Vec<Uuid> = match mailbox_id {
+                Some(id) => vec![id],
+                None => vault.list_mailboxes()?.into_iter().map(|m| m.id).collect(),
+            };
+            if target_ids.is_empty() {
+                bail!("no mailboxes configured yet; run `enkryptos mailbox add-gmail` first");
+            }
+
+            let engine = ReplySyncEngine::gmail(llm_fallback);
+            let opts = PollOptions {
+                folder,
+                max_messages: limit,
+                auto_apply_threshold,
+                ..Default::default()
+            };
+
+            for mid in target_ids {
+                let report = engine.poll_mailbox(&mut vault, mid, &opts).await?;
+                println!(
+                    "[POLL] {} ({}) — fetched={}, skipped_seen={}, matched={}, transitioned={}",
+                    report.mailbox_email,
+                    report.folder,
+                    report.fetched_count,
+                    report.skipped_already_seen,
+                    report.matched_count(),
+                    report.transitioned_count()
+                );
+                for item in &report.processed {
+                    println!(
+                        "  UID {:<6} | {:<22} ({:.2} via {}) | ref={:<12} | broker={:<16} | transitioned={}",
+                        item.imap_uid,
+                        format!("{:?}", item.classification),
+                        item.confidence,
+                        item.classifier_name,
+                        item.matched_reference_code.as_deref().unwrap_or("-"),
+                        item.matched_broker_id.as_deref().unwrap_or("-"),
+                        item.transitioned
+                    );
+                    for link in &item.extracted_links {
+                        println!("             LINK: {link}");
+                    }
+                }
+            }
+        }
+
+        Commands::Inbox { action } => match action {
+            InboxAction::List {
+                classification,
+                limit,
+                show_links,
+                show_body,
+            } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
+                let replies = vault.list_received_replies(classification.as_deref(), limit)?;
+                if replies.is_empty() {
+                    println!("No received replies matching filter.");
+                } else {
+                    for r in replies {
+                        println!(
+                            "[{}] {:<22} ({:.2}) | ref={:<12} | broker={:<16} | from={} | {}",
+                            r.received_at.format("%Y-%m-%d %H:%M"),
+                            r.classification,
+                            r.confidence,
+                            r.matched_reference_code.as_deref().unwrap_or("-"),
+                            r.matched_broker_id.as_deref().unwrap_or("-"),
+                            r.from_address,
+                            r.subject
+                        );
+                        println!("    summary: {}", r.summary);
+                        if show_links && !r.extracted_links.is_empty() {
+                            for link in &r.extracted_links {
+                                println!("    verify:  {link}");
+                            }
+                        }
+                        if show_body {
+                            println!("--- BODY ---\n{}\n--- END BODY ---\n", r.body_text);
+                        }
+                    }
+                }
+            }
+        },
+
         Commands::ClassifyTest {
             from,
             subject,
@@ -704,12 +862,13 @@ async fn main() -> Result<()> {
             let vault = open_vault(&cli.vault, cli.passphrase.as_deref())?;
             let stats = vault.stats()?;
             println!("Enkryptōs Vault Summary ({}):", cli.vault.display());
-            println!("  Family Profiles: {}", stats.profile_count);
-            println!("  Mailboxes:       {}", stats.mailbox_count);
-            println!("  Brokers Loaded:  {}", stats.broker_count);
-            println!("  Archived Emails: {}", stats.sent_message_count);
+            println!("  Family Profiles:  {}", stats.profile_count);
+            println!("  Mailboxes:        {}", stats.mailbox_count);
+            println!("  Brokers Loaded:   {}", stats.broker_count);
+            println!("  Archived Sent:    {}", stats.sent_message_count);
+            println!("  Received Replies: {}", stats.received_reply_count);
             if stats.request_counts_by_status.is_empty() {
-                println!("  Requests:        0");
+                println!("  Requests:         0");
             } else {
                 println!("  Requests by Status:");
                 for (st, cnt) in stats.request_counts_by_status {

@@ -15,6 +15,7 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 enkryptos-core.workspace = true
+enkryptos-llm.workspace = true
 enkryptos-mail.workspace = true
 enkryptos-registry.workspace = true
 enkryptos-templates.workspace = true

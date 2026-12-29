@@ -5,6 +5,7 @@ members = [
     "crates/enkryptos-vault",
     "crates/enkryptos-registry",
     "crates/enkryptos-templates",
+    "crates/enkryptos-llm",
     "crates/enkryptos-mail",
     "crates/enkryptos-cli",
 ]
@@ -19,29 +20,37 @@ enkryptos-core = { path = "crates/enkryptos-core" }
 enkryptos-vault = { path = "crates/enkryptos-vault" }
 enkryptos-registry = { path = "crates/enkryptos-registry" }
 enkryptos-templates = { path = "crates/enkryptos-templates" }
+enkryptos-llm = { path = "crates/enkryptos-llm" }
 enkryptos-mail = { path = "crates/enkryptos-mail" }
 
 anyhow = "1"
 argon2 = "0.5"
+async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
+futures-util = "0.3"
 hex = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+mail-parser = "0.9"
 minijinja = "2"
 rand = "0.8"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rpassword = "7"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "chrono"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
+webpki-roots = "1"
 zeroize = { version = "1", features = ["derive"] }
