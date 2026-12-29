@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Federal Checklist{% endblock %}
+{% block content %}
+<h1>US Federal Opt-Out Checklist</h1>
+<p class="lead">High-impact one-time opt-outs outside typical broker registries, tracked per family member inside SQLCipher.</p>
+
+{% if profiles %}
+<div class="tabs" role="tablist" aria-label="Select family member">
+  {% for p in profiles %}
+  <a class="tab" href="/checklist?profile_id={{ p.id }}" {% if selected_profile_id == p.id %}aria-current="true"{% endif %}>{{ p.full_name }}</a>
+  {% endfor %}
+</div>
+
+  {% for item in items %}
+  <article class="card">
+    <div class="card-header">
+      <div>
+        <h2>{{ item.name }}</h2>
+        <p class="muted">{{ item.scope }}</p>
+      </div>
+      <div class="badges">
+        <span class="badge">{{ item.frequency }}</span>
+        {% if item.completed %}
+        <span class="badge badge-ok">Completed {{ item.completed_date }}</span>
+        {% else %}
+        <span class="badge badge-warn">Pending</span>
+        {% endif %}
+      </div>
+    </div>
+    <div class="actions-row">
+      {% if item.safe_url %}
+      <a class="btn btn-sm btn-primary" href="{{ item.safe_url }}" target="_blank" rel="noopener noreferrer">Open Official Site ↗</a>
+      {% endif %}
+      <form method="post" action="/checklist/toggle" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="profile_id" value="{{ selected_profile_id }}">
+        <input type="hidden" name="item_id" value="{{ item.id }}">
+        <input type="hidden" name="completed" value="{% if item.completed %}false{% else %}true{% endif %}">
+        <button type="submit" class="btn btn-sm">{% if item.completed %}Mark Pending{% else %}Mark Completed{% endif %}</button>
+      </form>
+    </div>
+  </article>
+  {% endfor %}
+{% else %}
+<div class="card empty-state">
+  <h2>No Profiles Yet</h2>
+  <p>Add a family profile on the <a href="/">Overview</a> page to track checklist completions.</p>
+</div>
+{% endif %}
+{% endblock %}

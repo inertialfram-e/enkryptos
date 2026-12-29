@@ -2,14 +2,14 @@
 
 A **local-first, self-hosted, family-ready data-broker removal tool** written in Rust — built to own your personal privacy pipeline without paying recurring SaaS subscriptions or handing family PII to a third-party vendor.
 
-> **Status:** Milestone 3 (Encrypted Vault v3, Family Profiles, Declarative Broker Registry + CA CPPA CSV Importer, MiniJinja Templates with PII Minimization, Rate-Limited Gmail SMTP Dispatcher, Gmail IMAP Reply Poller + 4-Level Thread Matching, and Optional PII-Scrubbed Local LLM Fallback Classifier).
+> **Status:** Milestone 4 (Encrypted Vault v4, Family Profiles, Declarative Broker Registry + CA CPPA CSV Importer, MiniJinja Templates with PII Minimization, Rate-Limited Gmail SMTP Dispatcher, Gmail IMAP Reply Poller + Optional Local LLM Fallback, and Embedded Axum Family Web Dashboard).
 
 ---
 
 ## Why Enkryptōs?
 
-- **Zero third-party PII custody:** Family names, previous addresses, phone numbers, emails, Gmail App Passwords, and archived sent/received `.eml` messages live in a single **SQLCipher (AES-256)** encrypted SQLite database derived from your master passphrase via **Argon2id**, with sensitive fields wiped from RAM via `zeroize`.
-- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies (`rustls` + bundled SQLCipher), designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit included in [`deploy/enkryptos.service`](deploy/enkryptos.service)).
+- **Zero third-party PII custody:** Family names, previous addresses, phone numbers, emails, Gmail App Passwords, checklist progress, and archived sent/received `.eml` messages live in a single **SQLCipher (AES-256)** encrypted SQLite database derived from your master passphrase via **Argon2id**, with sensitive fields wiped from RAM via `zeroize`.
+- **Single binary for Proxmox LXC:** Compiles to one binary with minimal runtime dependencies (`rustls` + bundled SQLCipher + embedded HTML/CSS/JS assets), designed for an unprivileged Debian/Ubuntu LXC container (`systemd` unit included in [`deploy/enkryptos.service`](deploy/enkryptos.service)).
 - **Honest Jurisdiction Strategy (including New York):** Never falsifies state/EU residency. Uses polite universal US deletion/opt-out requests for states without a comprehensive adult statute (such as New York), automatically supports the **New York Child Data Protection Act (GBL Art. 39-FF)** for family members under 18, and tracks `jurisdiction_restricted` brokers cleanly so you can re-enable them if state law changes.
 - **Tiered PII Minimization:** Avoids leaking full street addresses and phone numbers to hundreds of brokers that may not have your data. Starts with high-visibility Tier 1 people-search sites and minimal-PII Tier 2 requests.
 - **Gmail-First Multi-Account Support:** Supports a dedicated Gmail per family member or a shared family privacy Gmail with plus-addressing (`Reply-To: user+enk-broker@gmail.com`) and conservative daily sending limits (15–20/day).
@@ -28,11 +28,12 @@ enkryptos/
 │   └── enkryptos.service         # Hardened systemd unit for Proxmox LXC
 └── crates/
     ├── enkryptos-core/           # Domain models, state machine, ReplyClassifier & PII redactor
-    ├── enkryptos-vault/          # SQLCipher encrypted SQLite vault + Argon2id KDF + EML archive
+    ├── enkryptos-vault/          # SQLCipher encrypted SQLite vault v4 + Argon2id KDF + EML archive
     ├── enkryptos-registry/       # YAML loader, validator, CA CPPA CSV importer
     ├── enkryptos-templates/      # MiniJinja jurisdiction templates + strict PII minimization
     ├── enkryptos-llm/            # Optional OpenAI-compatible / Ollama fallback classifier
     ├── enkryptos-mail/           # Rate-limited Gmail SMTP dispatcher + Gmail IMAPS reply poller
+    ├── enkryptos-web/            # Embedded Axum family dashboard (zero CDN / Node deps)
     └── enkryptos-cli/            # Single binary CLI (`enkryptos`)
 ```
 
@@ -44,7 +45,13 @@ enkryptos/
 # Build and run tests
 cargo test
 
-# Initialize an encrypted vault
+# Launch the embedded family web dashboard (creates or unlocks the vault in browser)
+cargo run -p enkryptos-cli -- serve --vault ./vault/enkryptos.db --bind 127.0.0.1:8080
+
+# Or bind on LAN behind HTTPS (Tailscale Serve / Caddy) with Secure __Host- cookies:
+# enkryptos serve --vault /var/lib/enkryptos/vault.db --bind 0.0.0.0:8080 --secure-cookies
+
+# Initialize an encrypted vault via CLI
 cargo run -p enkryptos-cli -- vault init --vault ./vault/enkryptos.db
 
 # Import starter Tier 1 & Tier 2 brokers into the vault
@@ -95,7 +102,7 @@ cargo run -p enkryptos-cli -- checklist
 - [x] **Milestone 1:** Encrypted SQLCipher vault, family profiles, Gmail mailbox config, YAML broker registry + CA CPPA CSV importer, request state machine, `ReplyClassifier` + PII redactor, CLI, Proxmox LXC systemd unit.
 - [x] **Milestone 2:** `enkryptos-templates` (MiniJinja templates with strict PII minimization) + `enkryptos-mail` rate-limited Gmail SMTP dispatcher (`rustls`), dry-run preview mode, and encrypted `.eml` archival in SQLCipher.
 - [x] **Milestone 3:** Gmail IMAPS reply poller (`async-imap` + `tokio-rustls` + `mail-parser`), 4-level request matching cascade, verification-link extraction, and `enkryptos-llm` optional OpenAI-compatible/Ollama fallback classifier with automatic PII redaction.
-- [ ] **Milestone 4:** Embedded Axum + HTMX web dashboard for family LAN / Tailscale use & guided Tier 1 web-form queue.
+- [x] **Milestone 4:** Embedded Axum local web dashboard (`enkryptos-web`) with passphrase unlock/lock, CSRF + Fetch Metadata + CSP hardening, per-family-member overview, guided Tier 1 web-form queue with minimal-PII copy buttons, inbox triage with sanitized verification links, responsive request tracker, and SQLCipher v4 federal opt-out checklist.
 - [ ] **Milestone 5:** Background daemon scheduler (follow-ups & 90/180-day re-checks), Proxmox LXC install script, and GitHub Actions CI.
 
 ---

@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Web-Form Queue{% endblock %}
+{% block content %}
+<h1>Guided Web-Form Queue</h1>
+<p class="lead">
+  Daily 5-minute workflow for Tier 1 people-search sites and brokers requiring CAPTCHAs, SMS, or profile lookups.
+  Only the minimal required PII fields for each broker are displayed below.
+</p>
+
+{% if profiles %}
+<div class="tabs" role="tablist" aria-label="Filter by family member">
+  <a class="tab" href="/queue" {% if not selected_profile_id %}aria-current="true"{% endif %}>All Family</a>
+  {% for p in profiles %}
+  <a class="tab" href="/queue?profile_id={{ p.id }}" {% if selected_profile_id == p.id %}aria-current="true"{% endif %}>{{ p.full_name }}</a>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if items %}
+  {% for item in items %}
+  <article class="card">
+    <div class="card-header">
+      <div>
+        <h2>{{ item.broker_name }}</h2>
+        <div class="muted">
+          Profile: <strong>{{ item.profile_name }}</strong> · Ref: <span class="mono">{{ item.reference_code }}</span> · SLA: {{ item.expected_sla_days }} days
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge badge-info">Tier {{ item.tier }}</span>
+        <span class="badge {% if item.status == "verification_needed" %}badge-warn{% endif %}">{{ item.status }}</span>
+        {% for vm in item.verification_methods %}
+        <span class="badge">{{ vm }}</span>
+        {% endfor %}
+      </div>
+    </div>
+
+    {% if item.web_form_notes %}
+    <p class="muted">{{ item.web_form_notes }}</p>
+    {% endif %}
+
+    {% if item.fields %}
+    <div class="pii-list" aria-label="Minimal required fields for {{ item.broker_name }}">
+      {% for field in item.fields %}
+      <div class="pii-row">
+        <div class="pii-meta">
+          <span class="pii-label">{{ field.label }}</span>
+          <span class="pii-val" id="{{ field.dom_id }}">{{ field.value }}</span>
+        </div>
+        <span class="copy">
+          <button type="button" class="copy-button" command="--copy" commandfor="{{ field.dom_id }}" aria-label="Copy {{ field.label }} for {{ item.broker_name }}">
+            <span class="icon-copy" aria-hidden="true">Copy</span>
+            <span class="icon-check" aria-hidden="true">✓</span>
+          </button>
+          <span class="tip" role="status"></span>
+        </span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div class="actions-row">
+      {% if item.opt_out_url %}
+      <a class="btn btn-primary" href="{{ item.opt_out_url }}" target="_blank" rel="noopener noreferrer">Open Opt-Out Page ↗</a>
+      {% endif %}
+
+      <form method="post" action="/queue/{{ item.reference_code }}/submitted" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="text" name="note" placeholder="Optional listing URL or note" aria-label="Optional listing URL or note">
+        <button type="submit" class="btn">Mark Submitted</button>
+      </form>
+    </div>
+  </article>
+  {% endfor %}
+{% else %}
+<div class="card empty-state">
+  <h2>Queue Clear</h2>
+  <p>No queued or verification-pending web-form requests match this filter.</p>
+  <a class="btn" href="/">Back to Overview</a>
+</div>
+{% endif %}
+{% endblock %}

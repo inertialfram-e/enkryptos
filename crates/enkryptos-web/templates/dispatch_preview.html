@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Dry-Run Dispatch Preview{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Dry-Run Dispatch Preview</h1>
+    <p class="lead">
+      No emails were sent and no request states were modified.
+      Mailbox: <span class="mono">{{ mailbox_email }}</span> (24h sent before run: {{ sent_before }}/{{ daily_limit }}).
+    </p>
+  </div>
+  <a class="btn" href="/">Back to Overview</a>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-value">{{ preview_count }}</div>
+    <div class="kpi-label">Email Previews</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ web_only_count }}</div>
+    <div class="kpi-label">Web-Form Only</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ cap_deferred_count }}</div>
+    <div class="kpi-label">Deferred by Daily Cap</div>
+  </div>
+</div>
+
+{% if items %}
+  {% for item in items %}
+  <article class="card">
+    <div class="card-header">
+      <div>
+        <h3>{{ item.broker_id }} · <span class="mono">{{ item.reference_code }}</span></h3>
+        {% if item.kind == "preview" %}
+        <div class="muted mono">To: {{ item.recipient_email }} · Reply-To: {{ item.reply_to }}</div>
+        {% elif item.kind == "web_only" %}
+        <div class="muted">No email channel — use the <a href="/queue">Web-Form Queue</a>.</div>
+        {% else %}
+        <div class="muted">Deferred until the 24-hour Gmail rate-limit window resets.</div>
+        {% endif %}
+      </div>
+      <div class="badges">
+        {% if item.kind == "preview" %}
+        <span class="badge badge-info">{{ item.template_key }}</span>
+        <span class="badge badge-ok">PII: {{ item.disclosed_fields }}</span>
+        {% elif item.kind == "web_only" %}
+        <span class="badge">Web-Form Only</span>
+        {% else %}
+        <span class="badge badge-warn">Daily Cap Reached</span>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if item.kind == "preview" %}
+    <details>
+      <summary>Preview subject &amp; email body</summary>
+      <p><strong>Subject:</strong> {{ item.subject }}</p>
+      <pre>{{ item.body_text }}</pre>
+    </details>
+    {% endif %}
+  </article>
+  {% endfor %}
+{% else %}
+<div class="card empty-state">
+  <p>No queued requests available for dry-run preview.</p>
+</div>
+{% endif %}
+{% endblock %}

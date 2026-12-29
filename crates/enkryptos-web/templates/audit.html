@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Audit &amp; Receipts{% endblock %}
+{% block content %}
+<h1>Audit Log &amp; Sent Receipts</h1>
+<p class="lead">Recent vault events and archived RFC 5322 email receipts (no passphrases or credentials are ever logged).</p>
+
+<section class="card">
+  <h2>Archived Sent Emails ({{ messages|length }})</h2>
+  {% if messages %}
+  <div tabindex="0" role="region" aria-labelledby="sent-caption" class="table-wrapper">
+    <table>
+      <caption id="sent-caption">Sent data-broker deletion emails stored encrypted in SQLCipher</caption>
+      <thead>
+        <tr>
+          <th scope="col">Sent (UTC)</th>
+          <th scope="col">Broker</th>
+          <th scope="col">Recipient</th>
+          <th scope="col">Template</th>
+          <th scope="col">Stage</th>
+          <th scope="col">Subject</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in messages %}
+        <tr>
+          <th scope="row" class="mono">{{ m.sent_at }}</th>
+          <td data-label="Broker">{{ m.broker_id }}</td>
+          <td data-label="Recipient" class="mono">{{ m.recipient_email }}</td>
+          <td data-label="Template" class="mono">{{ m.template_key }}</td>
+          <td data-label="Stage">{{ m.disclosure_stage }}</td>
+          <td data-label="Subject">{{ m.subject }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No sent emails archived yet.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Recent Audit Events ({{ events|length }})</h2>
+  {% if events %}
+  <div tabindex="0" role="region" aria-labelledby="audit-caption" class="table-wrapper">
+    <table>
+      <caption id="audit-caption">Recent vault security and lifecycle events</caption>
+      <thead>
+        <tr>
+          <th scope="col">Timestamp (UTC)</th>
+          <th scope="col">Event</th>
+          <th scope="col">Entity</th>
+          <th scope="col">Detail</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in events %}
+        <tr>
+          <th scope="row" class="mono">{{ e.created_at }}</th>
+          <td data-label="Event" class="mono">{{ e.event_type }}</td>
+          <td data-label="Entity" class="mono">{{ e.entity_id }}</td>
+          <td data-label="Detail">{{ e.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No audit events recorded.</p>
+  {% endif %}
+</section>
+{% endblock %}

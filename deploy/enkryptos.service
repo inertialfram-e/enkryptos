@@ -9,8 +9,9 @@ User=enkryptos
 Group=enkryptos
 WorkingDirectory=/var/lib/enkryptos
 
-# Future Milestones 4/5 will run `serve` here; adjust bind address for LAN / Tailscale
-ExecStart=/usr/local/bin/enkryptos status --vault /var/lib/enkryptos/vault.db
+# Bind loopback by default; for LAN / Tailscale family access, run behind Caddy/Tailscale Serve HTTPS
+# with `--bind 0.0.0.0:8080 --secure-cookies` (or pass via ENKRYPTOS_BIND / ENKRYPTOS_SECURE_COOKIES).
+ExecStart=/usr/local/bin/enkryptos serve --vault /var/lib/enkryptos/vault.db --bind 127.0.0.1:8080
 Restart=on-failure
 RestartSec=10
 
