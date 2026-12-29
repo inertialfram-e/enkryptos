@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Inbox Triage{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Inbox Triage</h1>
+    <p class="lead">Synced broker replies with sanitized one-click verification links and quick status overrides.</p>
+  </div>
+  <form method="post" action="/actions/poll" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">
+      Poll Gmail IMAP Now{% if llm_configured %} (Rules + LLM){% else %} (Rules Only){% endif %}
+    </button>
+  </form>
+</div>
+
+<div class="tabs" role="tablist" aria-label="Filter replies by classification">
+  <a class="tab" href="/inbox" {% if not selected_classification %}aria-current="true"{% endif %}>All</a>
+  <a class="tab" href="/inbox?classification=verification_needed" {% if selected_classification == "verification_needed" %}aria-current="true"{% endif %}>Verify Needed</a>
+  <a class="tab" href="/inbox?classification=needs_human_review" {% if selected_classification == "needs_human_review" %}aria-current="true"{% endif %}>Needs Review</a>
+  <a class="tab" href="/inbox?classification=removed" {% if selected_classification == "removed" %}aria-current="true"{% endif %}>Removed</a>
+  <a class="tab" href="/inbox?classification=no_record" {% if selected_classification == "no_record" %}aria-current="true"{% endif %}>No Record</a>
+  <a class="tab" href="/inbox?classification=jurisdiction_restricted" {% if selected_classification == "jurisdiction_restricted" %}aria-current="true"{% endif %}>Restricted</a>
+  <a class="tab" href="/inbox?classification=bounced" {% if selected_classification == "bounced" %}aria-current="true"{% endif %}>Bounced</a>
+</div>
+
+{% if replies %}
+  {% for r in replies %}
+  <article class="card">
+    <div class="card-header">
+      <div>
+        <h3>{{ r.subject }}</h3>
+        <div class="muted">
+          From: <span class="mono">{{ r.from_address }}</span> · {{ r.received_at }}
+          {% if r.matched_broker_id %} · Broker: <strong>{{ r.matched_broker_id }}</strong>{% endif %}
+          {% if r.matched_reference_code %} · Ref: <span class="mono">{{ r.matched_reference_code }}</span>{% endif %}
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge {% if r.classification == "removed" or r.classification == "no_record" %}badge-ok{% elif r.classification == "verification_needed" or r.classification == "needs_human_review" %}badge-warn{% elif r.classification == "bounced" %}badge-danger{% else %}badge-info{% endif %}">
+          {{ r.classification }}
+        </span>
+        <span class="badge">{{ r.confidence_pct }}% · {{ r.classifier_name }}</span>
+      </div>
+    </div>
+
+    <p>{{ r.summary }}</p>
+
+    {% if r.safe_links %}
+    <div class="link-list" aria-label="Verification links">
+      {% for link in r.safe_links %}
+      <a class="btn btn-sm btn-primary" href="{{ link }}" target="_blank" rel="noopener noreferrer">Open Verification Link ↗</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if r.matched_reference_code %}
+    <div class="actions-row">
+      <form method="post" action="/requests/{{ r.matched_reference_code }}/transition" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="hidden" name="status" value="in_progress">
+        <button type="submit" class="btn btn-sm">Mark Verified / In Progress</button>
+      </form>
+      <form method="post" action="/requests/{{ r.matched_reference_code }}/transition" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="hidden" name="status" value="removed">
+        <button type="submit" class="btn btn-sm">Mark Removed</button>
+      </form>
+      <form method="post" action="/requests/{{ r.matched_reference_code }}/transition" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="hidden" name="status" value="no_record">
+        <button type="submit" class="btn btn-sm">Mark No Record</button>
+      </form>
+    </div>
+    {% endif %}
+
+    <details>
+      <summary>View reply text</summary>
+      <pre>{{ r.body_text }}</pre>
+    </details>
+  </article>
+  {% endfor %}
+{% else %}
+<div class="card empty-state">
+  <h2>No Replies Found</h2>
+  <p>Run <strong>Poll Gmail IMAP Now</strong> to sync new replies from your configured Gmail mailboxes.</p>
+</div>
+{% endif %}
+{% endblock %}

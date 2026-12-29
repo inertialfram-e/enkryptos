@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Requests{% endblock %}
+{% block content %}
+<h1>Request Tracker</h1>
+<p class="lead">Filter and manually update every tracked data-broker deletion or opt-out request.</p>
+
+<div class="card">
+  <form method="get" action="/requests" class="inline-form">
+    <select name="profile_id" aria-label="Filter by profile">
+      <option value="">All Family Members</option>
+      {% for p in profiles %}
+      <option value="{{ p.id }}" {% if selected_profile_id == p.id %}selected{% endif %}>{{ p.full_name }}</option>
+      {% endfor %}
+    </select>
+    <select name="status" aria-label="Filter by status">
+      <option value="">All Statuses</option>
+      {% for st in all_statuses %}
+      <option value="{{ st }}" {% if selected_status == st %}selected{% endif %}>{{ st }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="btn btn-primary btn-sm">Apply Filter</button>
+    <a class="btn btn-sm" href="/requests">Clear</a>
+  </form>
+</div>
+
+{% if rows %}
+<div tabindex="0" role="region" aria-labelledby="requests-caption" class="table-wrapper">
+  <table class="requests-table">
+    <caption id="requests-caption">Tracked data-broker removal requests ({{ rows|length }})</caption>
+    <thead>
+      <tr>
+        <th scope="col">Broker</th>
+        <th scope="col">Reference</th>
+        <th scope="col">Profile</th>
+        <th scope="col">Status</th>
+        <th scope="col">Attempts</th>
+        <th scope="col">Next Action</th>
+        <th scope="col">Update</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <th scope="row">{{ r.broker_name }}</th>
+        <td data-label="Reference" class="mono">{{ r.reference_code }}</td>
+        <td data-label="Profile">{{ r.profile_name }}</td>
+        <td data-label="Status">
+          <span class="badge {% if r.status == "removed" or r.status == "no_record" %}badge-ok{% elif r.status == "verification_needed" or r.status == "overdue" %}badge-warn{% elif r.status == "bounced" or r.status == "non_compliant" %}badge-danger{% elif r.status == "sent" or r.status == "in_progress" %}badge-info{% endif %}">
+            {{ r.status }}
+          </span>
+        </td>
+        <td data-label="Attempts">{{ r.attempt_count }}</td>
+        <td data-label="Next Action" class="mono">{{ r.next_action_date }}</td>
+        <td data-label="Update">
+          <form method="post" action="/requests/{{ r.reference_code }}/transition" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <select name="status" aria-label="New status for {{ r.reference_code }}">
+              {% for st in r.allowed_statuses %}
+              <option value="{{ st }}" {% if st == r.status %}selected{% endif %}>{{ st }}</option>
+              {% endfor %}
+            </select>
+            <button type="submit" class="btn btn-sm">Save</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="card empty-state">
+  <h2>No Matching Requests</h2>
+  <p>Queue Tier 1 or Tier 2 requests from the <a href="/">Overview</a> page.</p>
+</div>
+{% endif %}
+{% endblock %}

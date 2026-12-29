@@ -12,6 +12,8 @@ use enkryptos_mail::{
 use enkryptos_registry::{import_ca_cppa_csv, load_brokers_from_dir};
 use enkryptos_templates::DisclosureStage;
 use enkryptos_vault::Vault;
+use enkryptos_web::WebConfig;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -112,6 +114,33 @@ enum Commands {
     Checklist,
     /// Show overall vault & removal status summary.
     Status,
+    /// Run the embedded local web dashboard for family LAN / Tailscale access.
+    Serve(Box<ServeArgs>),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Address and port to bind (default loopback only; use 0.0.0.0:8080 behind Tailscale/Caddy).
+    #[arg(long, env = "ENKRYPTOS_BIND", default_value = "127.0.0.1:8080")]
+    bind: SocketAddr,
+    /// Directory containing starter YAML broker definitions for the UI import button.
+    #[arg(long, default_value = "./brokers/starter")]
+    starter_dir: PathBuf,
+    /// Idle/absolute session timeout in minutes.
+    #[arg(long, default_value_t = 30)]
+    session_timeout_mins: u64,
+    /// Force Secure/__Host- cookies (enable when serving behind HTTPS / Caddy / Tailscale Serve).
+    #[arg(long, env = "ENKRYPTOS_SECURE_COOKIES", default_value_t = false)]
+    secure_cookies: bool,
+    /// Optional OpenAI-compatible / Ollama base URL for classifying ambiguous replies.
+    #[arg(long, env = "ENKRYPTOS_LLM_URL")]
+    llm_url: Option<String>,
+    /// Model name to use when `--llm-url` is set.
+    #[arg(long, env = "ENKRYPTOS_LLM_MODEL", default_value = "llama3.2")]
+    llm_model: String,
+    /// Optional Bearer API key for the LLM endpoint.
+    #[arg(long, env = "ENKRYPTOS_LLM_API_KEY", hide_env_values = true)]
+    llm_api_key: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -875,6 +904,32 @@ async fn main() -> Result<()> {
                     println!("    - {:<24} {}", st, cnt);
                 }
             }
+        }
+
+        Commands::Serve(args) => {
+            let ServeArgs {
+                bind,
+                starter_dir,
+                session_timeout_mins,
+                secure_cookies,
+                llm_url,
+                llm_model,
+                llm_api_key,
+            } = *args;
+            let llm_config = llm_url.filter(|u| !u.trim().is_empty()).map(|url| {
+                let mut cfg = LlmConfig::ollama(url, llm_model);
+                cfg.api_key = llm_api_key;
+                cfg
+            });
+            let config = WebConfig {
+                vault_path: cli.vault,
+                bind_addr: bind,
+                starter_brokers_dir: Some(starter_dir),
+                session_timeout_secs: session_timeout_mins.max(1) * 60,
+                secure_cookies,
+                llm_config,
+            };
+            enkryptos_web::serve(config).await?;
         }
     }
 

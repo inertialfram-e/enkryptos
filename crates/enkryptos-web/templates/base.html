@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}Enkryptōs{% endblock %} — Enkryptōs</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  {% if show_nav %}
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">E</span>
+        <span>Enkryptōs</span>
+      </a>
+      <nav class="primary-nav" aria-label="Primary">
+        <a href="/" {% if active_nav == "dashboard" %}aria-current="page"{% endif %}>Overview</a>
+        <a href="/queue" {% if active_nav == "queue" %}aria-current="page"{% endif %}>Web-Form Queue</a>
+        <a href="/inbox" {% if active_nav == "inbox" %}aria-current="page"{% endif %}>Inbox</a>
+        <a href="/requests" {% if active_nav == "requests" %}aria-current="page"{% endif %}>Requests</a>
+        <a href="/checklist" {% if active_nav == "checklist" %}aria-current="page"{% endif %}>Checklist</a>
+        <a href="/audit" {% if active_nav == "audit" %}aria-current="page"{% endif %}>Audit</a>
+      </nav>
+      <form method="post" action="/lock" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-sm btn-danger">Lock Vault</button>
+      </form>
+    </div>
+  </header>
+  {% endif %}
+  <main id="main" class="container">
+    {% if notice %}
+    <div class="notice notice-ok" role="status">{{ notice }}</div>
+    {% endif %}
+    {% if error %}
+    <div class="notice notice-error" role="alert">{{ error }}</div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    Enkryptōs · Local-first encrypted SQLCipher vault · Zero third-party PII custody
+  </footer>
+</body>
+</html>

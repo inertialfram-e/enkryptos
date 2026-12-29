@@ -20,6 +20,7 @@ enkryptos-mail.workspace = true
 enkryptos-registry.workspace = true
 enkryptos-templates.workspace = true
 enkryptos-vault.workspace = true
+enkryptos-web.workspace = true
 rpassword.workspace = true
 tokio.workspace = true
 tracing.workspace = true

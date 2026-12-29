@@ -1,0 +1,250 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Family Privacy Overview</h1>
+<p class="lead">Self-hosted data-broker removal dashboard. Run dry-run previews before dispatching live Gmail requests.</p>
+
+<section class="kpi-grid" aria-label="Vault statistics">
+  <div class="kpi-card">
+    <div class="kpi-value">{{ stats.profile_count }}</div>
+    <div class="kpi-label">Family Profiles</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ stats.broker_count }}</div>
+    <div class="kpi-label">Brokers Loaded</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ sent_count }}</div>
+    <div class="kpi-label">Sent / Awaiting</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ verification_needed_count }}</div>
+    <div class="kpi-label">Verify Action Needed</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ removed_count }}</div>
+    <div class="kpi-label">Removed / No Record</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ restricted_count }}</div>
+    <div class="kpi-label">Jurisdiction Restricted</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ attention_count }}</div>
+    <div class="kpi-label">Overdue / Bounced</div>
+  </div>
+</section>
+
+<section aria-labelledby="family-heading">
+  <h2 id="family-heading">Family Profiles</h2>
+  {% if profiles %}
+  <div class="grid-2">
+    {% for p in profiles %}
+    <article class="card">
+      <div class="card-header">
+        <div>
+          <h3>{{ p.full_name }}</h3>
+          <div class="muted mono">{{ p.primary_email }}</div>
+        </div>
+        <div class="badges">
+          <span class="badge badge-info">{{ p.jurisdiction }}</span>
+          {% if p.is_minor %}<span class="badge badge-warn">NY Minor CDPA</span>{% endif %}
+        </div>
+      </div>
+      <p class="muted">
+        Mailbox: <strong>{{ p.mailbox_label }}</strong> · Template: <span class="mono">{{ p.template_key }}</span>
+      </p>
+      <div class="stat-chips">
+        <span class="badge">Queued: {{ p.queued }}</span>
+        <span class="badge badge-info">Sent: {{ p.sent }}</span>
+        <span class="badge badge-warn">Verify: {{ p.verification_needed }}</span>
+        <span class="badge badge-ok">Done: {{ p.done }}</span>
+        <span class="badge">Restricted: {{ p.restricted }}</span>
+      </div>
+      <div class="actions-row">
+        <a class="btn btn-sm btn-primary" href="/queue?profile_id={{ p.id }}">Web-Form Queue</a>
+        <a class="btn btn-sm" href="/requests?profile_id={{ p.id }}">Requests</a>
+        <a class="btn btn-sm" href="/checklist?profile_id={{ p.id }}">Checklist</a>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="card empty-state">
+    <p>No family profiles stored yet. Add one below to start queuing removals.</p>
+  </div>
+  {% endif %}
+</section>
+
+<section class="grid-2" aria-label="Quick actions">
+  <div class="card">
+    <h2>Registry &amp; Sweep Actions</h2>
+    <div class="actions-row">
+      <form method="post" action="/brokers/import-starter" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn">Import Starter Brokers</button>
+      </form>
+      <form method="post" action="/actions/poll" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn">Poll Gmail IMAP{% if llm_configured %} (+ LLM){% endif %}</button>
+      </form>
+    </div>
+
+    {% if profiles %}
+    <hr>
+    <h3>Queue Requests for Profile</h3>
+    <form method="post" action="/requests/queue" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <select name="profile_id" aria-label="Profile to queue">
+        {% for p in profiles %}
+        <option value="{{ p.id }}">{{ p.full_name }}</option>
+        {% endfor %}
+      </select>
+      <select name="tier" aria-label="Broker tier">
+        <option value="1">Tier 1 (People-Search)</option>
+        <option value="2" selected>Tier 2 (Minimal-PII Email)</option>
+        <option value="3">Tier 3 (Deep Sweep)</option>
+      </select>
+      <button type="submit" class="btn btn-primary btn-sm">Queue</button>
+    </form>
+
+    <h3>Email Dispatch (Minimal PII First)</h3>
+    <div class="actions-row">
+      <form method="post" action="/actions/dispatch-dry-run" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <select name="profile_id" aria-label="Profile for dry-run preview">
+          {% for p in profiles %}
+          <option value="{{ p.id }}">{{ p.full_name }}</option>
+          {% endfor %}
+        </select>
+        <input type="number" name="limit" value="10" min="1" max="20" aria-label="Batch limit">
+        <button type="submit" class="btn btn-sm">Dry-Run Preview</button>
+      </form>
+    </div>
+    <div class="actions-row">
+      <form method="post" action="/actions/dispatch-live" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <select name="profile_id" aria-label="Profile for live Gmail send">
+          {% for p in profiles %}
+          <option value="{{ p.id }}">{{ p.full_name }}</option>
+          {% endfor %}
+        </select>
+        <input type="number" name="limit" value="5" min="1" max="20" aria-label="Live send limit">
+        <button type="submit" class="btn btn-sm btn-primary">Send Live Gmail Batch</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Mailboxes ({{ mailboxes|length }})</h2>
+    {% if mailboxes %}
+    <div class="pii-list">
+      {% for mb in mailboxes %}
+      <div class="pii-row">
+        <div class="pii-meta">
+          <strong>{{ mb.label }}</strong>
+          <span class="muted mono">{{ mb.email_address }} · cap {{ mb.daily_send_limit }}/day</span>
+        </div>
+        {% if profiles %}
+        <form method="post" action="/profiles/assign-mailbox" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="mailbox_id" value="{{ mb.id }}">
+          <select name="profile_id" aria-label="Assign {{ mb.label }} to profile">
+            {% for p in profiles %}
+            <option value="{{ p.id }}">{{ p.full_name }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="btn btn-sm">Assign</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">No Gmail mailboxes configured yet.</p>
+    {% endif %}
+
+    <details>
+      <summary>Add Gmail Account (App Password)</summary>
+      <form method="post" action="/mailboxes">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <div class="field">
+            <label for="mb_label">Label</label>
+            <input id="mb_label" name="label" type="text" required value="Family Gmail">
+          </div>
+          <div class="field">
+            <label for="mb_email">Gmail Address</label>
+            <input id="mb_email" name="email" type="email" required placeholder="family.privacy@gmail.com">
+          </div>
+          <div class="field">
+            <label for="mb_pw">2FA App Password</label>
+            <input id="mb_pw" name="app_password" type="password" required autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="mb_cap">Daily Cap (1–100)</label>
+            <input id="mb_cap" name="daily_limit" type="number" min="1" max="100" value="20">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Save Encrypted Mailbox</button>
+      </form>
+    </details>
+  </div>
+</section>
+
+<section class="card">
+  <details {% if not profiles %}open{% endif %}>
+    <summary>Add Family Member Profile</summary>
+    <form method="post" action="/profiles">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-grid">
+        <div class="field">
+          <label for="prof_name">Full Name</label>
+          <input id="prof_name" name="full_name" type="text" required placeholder="Jane Doe">
+        </div>
+        <div class="field">
+          <label for="prof_email">Primary Email</label>
+          <input id="prof_email" name="email" type="email" required placeholder="jane.privacy@gmail.com">
+        </div>
+        <div class="field">
+          <label for="prof_phone">Phone (optional)</label>
+          <input id="prof_phone" name="phone" type="text" placeholder="212-555-0100">
+        </div>
+        <div class="field">
+          <label for="prof_street">Street Address (optional, kept private)</label>
+          <input id="prof_street" name="street" type="text" placeholder="123 Main St">
+        </div>
+        <div class="field">
+          <label for="prof_city">City</label>
+          <input id="prof_city" name="city" type="text" required placeholder="New York">
+        </div>
+        <div class="field">
+          <label for="prof_state">State</label>
+          <input id="prof_state" name="state" type="text" required value="NY" maxlength="2">
+        </div>
+        <div class="field">
+          <label for="prof_zip">Postal Code</label>
+          <input id="prof_zip" name="postal_code" type="text" required placeholder="10001">
+        </div>
+        <div class="field">
+          <label for="prof_jur">Jurisdiction</label>
+          <select id="prof_jur" name="jurisdiction">
+            <option value="US-NY" selected>US-NY (Universal / Minor CDPA)</option>
+            <option value="US-CA">US-CA (CCPA/CPRA)</option>
+            <option value="EU-GDPR">EU (GDPR)</option>
+            <option value="UK-GDPR">UK (UK GDPR)</option>
+          </select>
+        </div>
+      </div>
+      <div class="actions-row">
+        <label class="checkbox-row">
+          <input type="checkbox" name="is_minor" value="true">
+          <span>Under 18 (enables NY Child Data Protection Act GBL Art. 39-FF)</span>
+        </label>
+        <button type="submit" class="btn btn-primary btn-sm">Add Profile</button>
+      </div>
+    </form>
+  </details>
+</section>
+{% endblock %}

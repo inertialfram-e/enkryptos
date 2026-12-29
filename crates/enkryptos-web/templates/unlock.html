@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{% if needs_init %}Initialize Vault{% else %}Unlock Vault{% endif %}{% endblock %}
+{% block content %}
+<div class="unlock-wrap">
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h1>Enkryptōs</h1>
+        <p class="lead">
+          {% if needs_init %}
+          Create a master passphrase to initialize your encrypted family SQLCipher vault.
+          {% else %}
+          Enter your vault passphrase to unlock the family privacy dashboard.
+          {% endif %}
+        </p>
+      </div>
+      <span class="brand-mark" aria-hidden="true">E</span>
+    </div>
+
+    <p class="muted mono">{{ vault_path }}</p>
+
+    <form method="post" action="/unlock">
+      <div class="field">
+        <label for="passphrase">Master Passphrase</label>
+        <input id="passphrase" name="passphrase" type="password" required minlength="8" autocomplete="{% if needs_init %}new-password{% else %}current-password{% endif %}">
+      </div>
+      {% if needs_init %}
+      <div class="field">
+        <label for="confirm_passphrase">Confirm Passphrase</label>
+        <input id="confirm_passphrase" name="confirm_passphrase" type="password" required minlength="8" autocomplete="new-password">
+      </div>
+      {% endif %}
+      <div class="actions-row">
+        <button type="submit" class="btn btn-primary">
+          {% if needs_init %}Initialize &amp; Unlock{% else %}Unlock Vault{% endif %}
+        </button>
+      </div>
+    </form>
+
+    <p class="muted">
+      All family profiles, Gmail App Passwords, and archived emails stay AES-256 encrypted on disk. Your passphrase is never written to disk.
+    </p>
+  </div>
+</div>
+{% endblock %}

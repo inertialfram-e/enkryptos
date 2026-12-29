@@ -221,6 +221,15 @@ CREATE TABLE IF NOT EXISTS received_replies (
     FOREIGN KEY(matched_request_id) REFERENCES removal_requests(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS checklist_completions (
+    profile_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    notes TEXT,
+    PRIMARY KEY(profile_id, item_id),
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_requests_profile_status
     ON removal_requests(profile_id, status);
 CREATE INDEX IF NOT EXISTS idx_requests_reference
@@ -254,7 +263,7 @@ impl Vault {
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', '3')",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '4')",
             [],
         )?;
 
@@ -288,11 +297,11 @@ impl Vault {
         );
         match version {
             Ok(ver) => {
-                if ver != "3" {
-                    // Idempotently ensure newer tables & indexes exist when upgrading v1/v2 vaults.
+                if ver != "4" {
+                    // Idempotently ensure newer tables & indexes exist when upgrading v1/v2/v3 vaults.
                     conn.execute_batch(SCHEMA_SQL)?;
                     conn.execute(
-                        "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+                        "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
                         [],
                     )?;
                 }
@@ -1150,6 +1159,110 @@ impl Vault {
         }
     }
 
+    // --- Web-Form Queue & Federal Opt-Out Checklist ---
+
+    /// Mark a web-form request as submitted (`Sent`), set SLA follow-up date, and record audit event.
+    pub fn mark_web_form_submitted(
+        &self,
+        reference_code: &str,
+        sla_days: u16,
+        note: Option<String>,
+    ) -> Result<RemovalRequest, VaultError> {
+        let mut req = self
+            .find_request_by_reference(reference_code)?
+            .ok_or_else(|| VaultError::RecordNotFound(reference_code.to_string()))?;
+
+        let prev = req.status;
+        let final_note = note
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Submitted via guided web-form queue".to_string());
+        req.transition(RequestStatus::Sent, Some(final_note))?;
+        let now = Utc::now();
+        req.next_action_at = Some(now + chrono::Duration::days(i64::from(sla_days)));
+
+        self.conn.execute(
+            "UPDATE removal_requests
+             SET status = ?1, attempt_count = ?2, last_sent_at = ?3,
+                 next_action_at = ?4, notes = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                req.status.to_string(),
+                req.attempt_count,
+                req.last_sent_at.map(|d| d.to_rfc3339()),
+                req.next_action_at.map(|d| d.to_rfc3339()),
+                req.notes,
+                req.updated_at.to_rfc3339(),
+                req.id.to_string(),
+            ],
+        )?;
+
+        self.log_audit(
+            "web_form_submitted",
+            Some(&req.reference_code),
+            &format!("{} -> sent (broker={}, sla={}d)", prev, req.broker_id, sla_days),
+        )?;
+        Ok(req)
+    }
+
+    pub fn set_checklist_item(
+        &self,
+        profile_id: Uuid,
+        item_id: &str,
+        completed: bool,
+        notes: Option<&str>,
+    ) -> Result<(), VaultError> {
+        if completed {
+            self.conn.execute(
+                "INSERT INTO checklist_completions (profile_id, item_id, completed_at, notes)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id, item_id) DO UPDATE SET
+                   completed_at = excluded.completed_at,
+                   notes = excluded.notes",
+                params![
+                    profile_id.to_string(),
+                    item_id,
+                    Utc::now().to_rfc3339(),
+                    notes,
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM checklist_completions WHERE profile_id = ?1 AND item_id = ?2",
+                params![profile_id.to_string(), item_id],
+            )?;
+        }
+        self.log_audit(
+            "checklist_updated",
+            Some(&profile_id.to_string()),
+            &format!("item=`{item_id}` completed={completed}"),
+        )?;
+        Ok(())
+    }
+
+    pub fn list_checklist_completions(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<BTreeMap<String, DateTime<Utc>>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, completed_at FROM checklist_completions WHERE profile_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![profile_id.to_string()], |r| {
+            let item_id: String = r.get(0)?;
+            let ts: String = r.get(1)?;
+            let dt = DateTime::parse_from_rfc3339(&ts)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok((item_id, dt))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, dt) = row?;
+            out.insert(id, dt);
+        }
+        Ok(out)
+    }
+
     pub fn stats(&self) -> Result<VaultStats, VaultError> {
         let profile_count: usize = self
             .conn
@@ -1350,5 +1463,78 @@ mod tests {
         assert_eq!(stats.mailbox_count, 1);
         assert_eq!(stats.broker_count, 1);
         assert_eq!(stats.request_counts_by_status.get("sent"), Some(&1));
+    }
+
+    #[test]
+    fn web_form_submitted_and_checklist_toggles_work() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vault.db");
+        let mut vault = Vault::init(&db_path, "test-pass").unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Casey NY".into(),
+            aliases: vec![],
+            emails: vec!["casey@gmail.com".into()],
+            phones: vec![],
+            addresses: vec![],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        let broker = Broker {
+            id: "spokeo".into(),
+            name: "Spokeo".into(),
+            domain: "spokeo.com".into(),
+            tier: Tier::Tier1PeopleSearch,
+            category: BrokerCategory::PeopleSearch,
+            channels: vec![BrokerChannel::WebForm {
+                url: "https://www.spokeo.com/optout".into(),
+                notes: None,
+            }],
+            required_fields: RequiredFields {
+                initial: vec![PiiField::FullName, PiiField::Email],
+                verification: vec![],
+            },
+            verification_methods: vec![],
+            honors_non_statutory_us: true,
+            expected_sla_days: 7,
+            recheck_days: 90,
+            sources: vec!["starter".into()],
+            notes: None,
+        };
+        vault.upsert_brokers(&[broker]).unwrap();
+        vault
+            .queue_requests_for_tier(profile.id, Tier::Tier1PeopleSearch)
+            .unwrap();
+
+        let reqs = vault.list_requests(Some(profile.id), None).unwrap();
+        let ref_code = reqs[0].reference_code.clone();
+
+        let before = Utc::now();
+        let updated = vault
+            .mark_web_form_submitted(&ref_code, 7, None)
+            .unwrap();
+        assert_eq!(updated.status, RequestStatus::Sent);
+        assert_eq!(updated.attempt_count, 1);
+        assert!(updated.last_sent_at.is_some());
+        let next = updated.next_action_at.expect("next_action_at must be set");
+        assert!(next >= before + chrono::Duration::days(6));
+
+        vault
+            .set_checklist_item(profile.id, "optoutprescreen", true, Some("5-year online"))
+            .unwrap();
+        let done = vault.list_checklist_completions(profile.id).unwrap();
+        assert!(done.contains_key("optoutprescreen"));
+
+        vault
+            .set_checklist_item(profile.id, "optoutprescreen", false, None)
+            .unwrap();
+        let done_after = vault.list_checklist_completions(profile.id).unwrap();
+        assert!(done_after.is_empty());
     }
 }
