@@ -20,3 +20,8 @@ Cargo.lock
 *.swo
 .vscode/
 .idea/
+
+# Formal verification build/check artifacts
+proofs/.lake/
+specs/states/
+

@@ -1,0 +1,6 @@
+name = "EnkryptosProofs"
+version = "0.1.0"
+defaultTargets = ["EnkryptosProofs"]
+
+[[lean_lib]]
+name = "EnkryptosProofs"

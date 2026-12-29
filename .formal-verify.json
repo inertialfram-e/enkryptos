@@ -1,0 +1,20 @@
+{
+  "enabled": true,
+  "verifyWhenClean": false,
+  "maxStopRetries": 4,
+  "lean": {
+    "enabled": true,
+    "dirs": ["proofs"],
+    "allowAxioms": []
+  },
+  "tla": {
+    "enabled": true,
+    "specs": [
+      "specs/RequestLifecycle.cfg",
+      "specs/VaultSession.cfg"
+    ],
+    "deadlockCheck": true,
+    "workers": "auto",
+    "timeoutSeconds": 60
+  }
+}

@@ -107,7 +107,33 @@ cargo run -p enkryptos-cli -- checklist
 
 ---
 
+## Formal Verification (TLA+ & Lean 4)
+
+Critical concurrency, lifecycle, PII-minimization, and URL-sanitization invariants are formally checked alongside the Rust workspace (configured via [`.formal-verify.json`](.formal-verify.json)):
+
+- **TLA+ (`specs/`):**
+  - `specs/RequestLifecycle.tla` / `.cfg` — Request state-machine edges, Gmail 24h daily cap (`DailyCapNeverExceeded`), archive-count agreement (`AttemptsMatchSentArchive`), idempotent IMAP UID ingestion (`ImapUidAppliedAtMostOnce`), and cursor monotonicity.
+  - `specs/VaultSession.tla` / `.cfg` — Concurrent HTTP unlock/lock atomicity (`VaultLockedImpliesNoSessions`), active-session CSRF validity, revocation finality, and Fetch Metadata + auth enforcement (`ZeroUnauthorizedAccess`).
+- **Lean 4 (`proofs/`):**
+  - `proofs/EnkryptosProofs/PiiMinimization.lean` — Verification-only fields never leak at `initial` disclosure; NY adults select `us_universal` and never claim CA/EU/UK/minor statutes.
+  - `proofs/EnkryptosProofs/RequestStateMachine.lean` — Reflexivity, `queued` only exits to `sent`, `non_compliant` is absorbing, and `removed -> recheck_due -> queued` cycle.
+  - `proofs/EnkryptosProofs/UrlSecurity.lean` — Rejects `javascript:`, `data:`, `vbscript:`, protocol-relative `//`, external `https://`, and backslashes in relative redirects.
+
+```bash
+# Run all configured Lean 4 and TLA+ checks
+python3 ~/.gemini/config/skills/formal-verification/scripts/verify_stop.py --cli .
+
+# Or invoke TLC and Lake directly
+java -XX:+UseParallelGC -cp ~/.local/share/tla/tla2tools.jar tlc2.TLC \
+  -workers auto -cleanup -metadir /tmp/tlc-meta \
+  -config specs/RequestLifecycle.cfg specs/RequestLifecycle.tla
+(cd proofs && PATH="$HOME/.elan/bin:$PATH" lake build)
+```
+
+---
+
 ## License
 
 Licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`) — a source-available license (not OSI open source) that grants MIT-style permissions to everyone except Excluded Parties. See [`LICENSE`](LICENSE) for full terms.
+
 
