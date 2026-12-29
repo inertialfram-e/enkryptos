@@ -577,4 +577,49 @@ mod tests {
         assert!(!rendered.contains("secret.person@gmail.com"));
         assert!(!rendered.contains("212-555-0199"));
     }
+
+    #[test]
+    fn state_machine_matches_formal_invariants() {
+        let all = [
+            RequestStatus::Queued,
+            RequestStatus::Sent,
+            RequestStatus::VerificationNeeded,
+            RequestStatus::InProgress,
+            RequestStatus::Removed,
+            RequestStatus::NoRecord,
+            RequestStatus::JurisdictionRestricted,
+            RequestStatus::Bounced,
+            RequestStatus::Overdue,
+            RequestStatus::NonCompliant,
+            RequestStatus::RecheckDue,
+        ];
+
+        let mut non_self_edges = 0usize;
+        for &from in &all {
+            assert!(
+                from.can_transition_to(from),
+                "reflexivity violated for {from}"
+            );
+            for &to in &all {
+                if from != to && from.can_transition_to(to) {
+                    non_self_edges += 1;
+                }
+                if from == RequestStatus::Queued && from != to {
+                    assert_eq!(
+                        from.can_transition_to(to),
+                        to == RequestStatus::Sent,
+                        "queued must only exit to sent, got {to}"
+                    );
+                }
+                if from == RequestStatus::NonCompliant && from != to {
+                    assert!(
+                        !from.can_transition_to(to),
+                        "non_compliant must be absorbing, allowed {to}"
+                    );
+                }
+            }
+        }
+        assert_eq!(non_self_edges, 25);
+    }
 }
+

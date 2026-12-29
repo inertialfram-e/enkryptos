@@ -1008,7 +1008,7 @@ impl Vault {
     ) -> Result<bool, VaultError> {
         let links_json = serde_json::to_string(&reply.extracted_links)?;
         let tx = self.conn.transaction()?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO received_replies
              (id, mailbox_id, imap_uid, message_id, in_reply_to, from_address, to_address,
               subject, body_text, raw_eml, matched_request_id, matched_reference_code,
@@ -1040,48 +1040,53 @@ impl Vault {
         )?;
 
         let mut transitioned = false;
-        if let (Some(req_id), Some(next_status)) = (reply.matched_request_id, auto_apply_status) {
-            if let Some(mut req) = tx
-                .query_row(
-                    "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
-                            last_sent_at, next_action_at, notes, created_at, updated_at
-                     FROM removal_requests WHERE id = ?1",
-                    params![req_id.to_string()],
-                    Self::row_to_request,
-                )
-                .optional()?
+        // Guard against duplicate (mailbox_id, imap_uid) replays re-applying state transitions
+        // or audit events (`ImapUidAppliedAtMostOnce` in `specs/RequestLifecycle.tla`).
+        if inserted > 0 {
+            if let (Some(req_id), Some(next_status)) = (reply.matched_request_id, auto_apply_status)
             {
-                let prev = req.status;
-                if prev != next_status
-                    && req
-                        .transition(next_status, Some(reply.summary.clone()))
-                        .is_ok()
+                if let Some(mut req) = tx
+                    .query_row(
+                        "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                                last_sent_at, next_action_at, notes, created_at, updated_at
+                         FROM removal_requests WHERE id = ?1",
+                        params![req_id.to_string()],
+                        Self::row_to_request,
+                    )
+                    .optional()?
                 {
-                    tx.execute(
-                        "UPDATE removal_requests
-                         SET status = ?1, notes = ?2, updated_at = ?3
-                         WHERE id = ?4",
-                        params![
-                            req.status.to_string(),
-                            req.notes,
-                            req.updated_at.to_rfc3339(),
-                            req.id.to_string(),
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO audit_events (event_type, entity_id, detail, created_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            "reply_auto_transition",
-                            &req.reference_code,
-                            format!(
-                                "{} -> {} via {} (conf={:.2})",
-                                prev, req.status, reply.classifier_name, reply.confidence
-                            ),
-                            Utc::now().to_rfc3339(),
-                        ],
-                    )?;
-                    transitioned = true;
+                    let prev = req.status;
+                    if prev != next_status
+                        && req
+                            .transition(next_status, Some(reply.summary.clone()))
+                            .is_ok()
+                    {
+                        tx.execute(
+                            "UPDATE removal_requests
+                             SET status = ?1, notes = ?2, updated_at = ?3
+                             WHERE id = ?4",
+                            params![
+                                req.status.to_string(),
+                                req.notes,
+                                req.updated_at.to_rfc3339(),
+                                req.id.to_string(),
+                            ],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO audit_events (event_type, entity_id, detail, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                "reply_auto_transition",
+                                &req.reference_code,
+                                format!(
+                                    "{} -> {} via {} (conf={:.2})",
+                                    prev, req.status, reply.classifier_name, reply.confidence
+                                ),
+                                Utc::now().to_rfc3339(),
+                            ],
+                        )?;
+                        transitioned = true;
+                    }
                 }
             }
         }
@@ -1536,5 +1541,129 @@ mod tests {
             .unwrap();
         let done_after = vault.list_checklist_completions(profile.id).unwrap();
         assert!(done_after.is_empty());
+    }
+
+    #[test]
+    fn duplicate_imap_uid_does_not_reapply_transition() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vault.db");
+        let mut vault = Vault::init(&db_path, "test-pass").unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Dana NY".into(),
+            aliases: vec![],
+            emails: vec!["dana@gmail.com".into()],
+            phones: vec![],
+            addresses: vec![],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        let mailbox =
+            MailboxConfig::gmail_app_password("Dana Gmail", "dana@gmail.com", "abcd-efgh", 20);
+        vault.upsert_mailbox(&mailbox).unwrap();
+
+        let broker = Broker {
+            id: "acxiom".into(),
+            name: "Acxiom LLC".into(),
+            domain: "acxiom.com".into(),
+            tier: Tier::Tier2RegisteredMinimal,
+            category: BrokerCategory::MarketingAggregator,
+            channels: vec![BrokerChannel::Email {
+                address: "privacy@acxiom.com".into(),
+            }],
+            required_fields: RequiredFields {
+                initial: vec![PiiField::FullName, PiiField::Email],
+                verification: vec![],
+            },
+            verification_methods: vec![],
+            honors_non_statutory_us: true,
+            expected_sla_days: 45,
+            recheck_days: 180,
+            sources: vec!["starter".into()],
+            notes: None,
+        };
+        vault.upsert_brokers(&[broker]).unwrap();
+        vault
+            .queue_requests_for_tier(profile.id, Tier::Tier2RegisteredMinimal)
+            .unwrap();
+
+        let req = vault.list_requests(Some(profile.id), None).unwrap().remove(0);
+        let req = vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Sent, None)
+            .unwrap();
+
+        let now = Utc::now();
+        let reply = ReceivedReply {
+            id: Uuid::new_v4(),
+            mailbox_id: mailbox.id,
+            imap_uid: 42,
+            message_id: Some("<reply-42@acxiom.com>".into()),
+            in_reply_to: None,
+            from_address: "privacy@acxiom.com".into(),
+            to_address: Some("dana+enk-acxiom@gmail.com".into()),
+            subject: "Re: Deletion Request".into(),
+            body_text: "Your data has been deleted.".into(),
+            raw_eml: "Subject: Re: Deletion Request\r\n\r\nDeleted.".into(),
+            matched_request_id: Some(req.id),
+            matched_reference_code: Some(req.reference_code.clone()),
+            matched_broker_id: Some("acxiom".into()),
+            classification: "removed".into(),
+            confidence: 0.95,
+            classifier_name: "rule_based".into(),
+            extracted_links: vec![],
+            summary: "Confirmed removal".into(),
+            received_at: now,
+            processed_at: now,
+        };
+
+        let first = vault
+            .record_received_reply(&reply, Some(RequestStatus::Removed))
+            .unwrap();
+        assert!(first);
+        let audit_after_first = vault
+            .recent_audit_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == "reply_auto_transition")
+            .count();
+        assert_eq!(audit_after_first, 1);
+
+        // Move request to recheck_due -> queued -> sent so a replayed transition would otherwise be valid.
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::RecheckDue, None)
+            .unwrap();
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Queued, None)
+            .unwrap();
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Sent, None)
+            .unwrap();
+
+        let mut replay = reply.clone();
+        replay.id = Uuid::new_v4();
+        let second = vault
+            .record_received_reply(&replay, Some(RequestStatus::Removed))
+            .unwrap();
+        assert!(!second, "duplicate (mailbox_id, imap_uid) must not re-apply transition");
+
+        let req_after = vault
+            .find_request_by_reference(&req.reference_code)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_after.status, RequestStatus::Sent);
+
+        let audit_after_second = vault
+            .recent_audit_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == "reply_auto_transition")
+            .count();
+        assert_eq!(audit_after_second, 1);
     }
 }

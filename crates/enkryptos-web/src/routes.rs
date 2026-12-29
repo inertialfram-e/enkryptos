@@ -268,17 +268,17 @@ pub async fn unlock_post(
         }
     };
 
+    let session_id = random_hex_token(32);
+    let csrf_token = random_hex_token(32);
+    let expires_at = Utc::now() + Duration::seconds(state.config.session_timeout_secs as i64);
+
+    // Hold `vault -> sessions` lock order atomically so `VaultLockedImpliesNoSessions`
+    // in `specs/VaultSession.tla` holds against concurrent `lock_post` calls.
     {
         let mut vault_guard = state.vault.lock().await;
         if vault_guard.is_none() {
             *vault_guard = Some(opened_vault);
         }
-    }
-
-    let session_id = random_hex_token(32);
-    let csrf_token = random_hex_token(32);
-    let expires_at = Utc::now() + Duration::seconds(state.config.session_timeout_secs as i64);
-    {
         let mut sessions = state.sessions.write().await;
         sessions.retain(|_, s| s.expires_at > Utc::now());
         sessions.insert(
@@ -325,8 +325,13 @@ pub async fn lock_post(
         return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
     }
 
-    *state.vault.lock().await = None;
-    state.sessions.write().await.clear();
+    // Hold `vault -> sessions` lock order atomically so `VaultLockedImpliesNoSessions`
+    // in `specs/VaultSession.tla` holds against concurrent `unlock_post` calls.
+    {
+        let mut vault_guard = state.vault.lock().await;
+        *vault_guard = None;
+        state.sessions.write().await.clear();
+    }
 
     let secure = is_https_request(&headers, state.config.secure_cookies);
     let mut resp = Redirect::to("/unlock?notice=Vault+locked.").into_response();
