@@ -74,6 +74,12 @@
         <input type="hidden" name="status" value="no_record">
         <button type="submit" class="btn btn-sm">Mark No Record</button>
       </form>
+      {% if r.is_verification_needed %}
+      <form method="post" action="/requests/{{ r.matched_reference_code }}/verify-preview" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-sm btn-primary">Preview Verification Reply</button>
+      </form>
+      {% endif %}
     </div>
     {% endif %}
 

@@ -7,9 +7,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -19,6 +20,8 @@ pub enum VaultError {
     NotFound(String),
     #[error("invalid passphrase or corrupted encrypted vault")]
     InvalidPassphrase,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
     #[error("database error: {0}")]
@@ -72,6 +75,7 @@ pub struct ImapCursor {
 pub struct ReceivedReply {
     pub id: Uuid,
     pub mailbox_id: Uuid,
+    pub uidvalidity: u32,
     pub imap_uid: u32,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
@@ -147,6 +151,8 @@ impl MaintenanceReport {
 /// Encrypted local SQLCipher vault storing family PII, Gmail credentials, brokers, and requests.
 pub struct Vault {
     conn: Connection,
+    path: PathBuf,
+    hex_key: Zeroizing<String>,
 }
 
 const SCHEMA_SQL: &str = r#"
@@ -239,6 +245,7 @@ CREATE TABLE IF NOT EXISTS imap_cursors (
 CREATE TABLE IF NOT EXISTS received_replies (
     id TEXT PRIMARY KEY,
     mailbox_id TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL DEFAULT 0,
     imap_uid INTEGER NOT NULL,
     message_id TEXT,
     in_reply_to TEXT,
@@ -257,7 +264,7 @@ CREATE TABLE IF NOT EXISTS received_replies (
     summary TEXT NOT NULL,
     received_at TEXT NOT NULL,
     processed_at TEXT NOT NULL,
-    UNIQUE(mailbox_id, imap_uid),
+    UNIQUE(mailbox_id, uidvalidity, imap_uid),
     FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE,
     FOREIGN KEY(matched_request_id) REFERENCES removal_requests(id) ON DELETE SET NULL
 );
@@ -304,7 +311,7 @@ impl Vault {
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', '4')",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '5')",
             [],
         )?;
 
@@ -314,7 +321,11 @@ impl Vault {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
 
-        let vault = Self { conn };
+        let vault = Self {
+            conn,
+            path: path.to_path_buf(),
+            hex_key,
+        };
         vault.log_audit("vault_init", None, "Initialized encrypted SQLCipher vault")?;
         Ok(vault)
     }
@@ -327,7 +338,7 @@ impl Vault {
         let salt = crypto::read_salt_file(path)?;
         let hex_key = crypto::derive_sqlcipher_hex_key(passphrase.as_bytes(), &salt)?;
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         Self::apply_key_and_pragmas(&conn, &hex_key)?;
 
         // Probe encrypted schema so a bad passphrase fails immediately with InvalidPassphrase.
@@ -338,18 +349,97 @@ impl Vault {
         );
         match version {
             Ok(ver) => {
-                if ver != "4" {
-                    // Idempotently ensure newer tables & indexes exist when upgrading v1/v2/v3 vaults.
+                if ver != "5" {
+                    // Idempotently ensure newer tables & indexes exist when upgrading v1..v4 vaults.
                     conn.execute_batch(SCHEMA_SQL)?;
+                    Self::migrate_received_replies_v5(&mut conn)?;
                     conn.execute(
-                        "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+                        "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
                         [],
                     )?;
                 }
-                Ok(Self { conn })
+                Ok(Self {
+                    conn,
+                    path: path.to_path_buf(),
+                    hex_key,
+                })
             }
             Err(_) => Err(VaultError::InvalidPassphrase),
         }
+    }
+
+    fn migrate_received_replies_v5(conn: &mut Connection) -> Result<(), VaultError> {
+        let has_uidvalidity = {
+            let mut stmt = conn.prepare("PRAGMA table_info(received_replies)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "uidvalidity" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if has_uidvalidity {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE received_replies_v5 (
+                id TEXT PRIMARY KEY,
+                mailbox_id TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL DEFAULT 0,
+                imap_uid INTEGER NOT NULL,
+                message_id TEXT,
+                in_reply_to TEXT,
+                from_address TEXT NOT NULL,
+                to_address TEXT,
+                subject TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                raw_eml TEXT NOT NULL,
+                matched_request_id TEXT,
+                matched_reference_code TEXT,
+                matched_broker_id TEXT,
+                classification TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                classifier_name TEXT NOT NULL,
+                extracted_links_json TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                processed_at TEXT NOT NULL,
+                UNIQUE(mailbox_id, uidvalidity, imap_uid),
+                FOREIGN KEY(mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE,
+                FOREIGN KEY(matched_request_id) REFERENCES removal_requests(id) ON DELETE SET NULL
+            );
+            INSERT INTO received_replies_v5 (
+                id, mailbox_id, uidvalidity, imap_uid, message_id, in_reply_to,
+                from_address, to_address, subject, body_text, raw_eml,
+                matched_request_id, matched_reference_code, matched_broker_id,
+                classification, confidence, classifier_name, extracted_links_json,
+                summary, received_at, processed_at
+            )
+            SELECT
+                id, mailbox_id,
+                COALESCE((SELECT c.uidvalidity FROM imap_cursors c WHERE c.mailbox_id = received_replies.mailbox_id LIMIT 1), 0),
+                imap_uid, message_id, in_reply_to,
+                from_address, to_address, subject, body_text, raw_eml,
+                matched_request_id, matched_reference_code, matched_broker_id,
+                classification, confidence, classifier_name, extracted_links_json,
+                summary, received_at, processed_at
+            FROM received_replies;
+            DROP TABLE received_replies;
+            ALTER TABLE received_replies_v5 RENAME TO received_replies;
+            CREATE INDEX IF NOT EXISTS idx_received_replies_classification
+                ON received_replies(classification, received_at);
+            CREATE INDEX IF NOT EXISTS idx_received_replies_request
+                ON received_replies(matched_request_id);
+            "#,
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn apply_key_and_pragmas(conn: &Connection, hex_key: &str) -> Result<(), VaultError> {
@@ -358,6 +448,90 @@ impl Vault {
             "PRAGMA key = \"x'{hex_key}'\";\nPRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;"
         ))
         .map_err(|_| VaultError::InvalidPassphrase)?;
+        Ok(())
+    }
+
+    /// Create an encrypted online backup of the SQLCipher vault (and companion `.salt`) at `dest_path`.
+    pub fn backup_to(&self, dest_path: &Path) -> Result<(), VaultError> {
+        let dest_salt = crypto::salt_path_for(dest_path);
+        if dest_path.exists() || dest_salt.exists() {
+            return Err(VaultError::AlreadyExists(dest_path.display().to_string()));
+        }
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if self.hex_key.len() != 64 || !self.hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VaultError::InvalidArgument(
+                "internal vault key format invalid".into(),
+            ));
+        }
+
+        crypto::copy_salt_file(&self.path, dest_path)?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        let attach_sql = format!(
+            "ATTACH DATABASE ?1 AS enk_backup KEY \"x'{}'\"",
+            self.hex_key.as_str()
+        );
+        if let Err(err) = self
+            .conn
+            .execute(&attach_sql, params![dest_path.to_string_lossy().as_ref()])
+        {
+            let _ = fs::remove_file(&dest_salt);
+            return Err(VaultError::Db(err));
+        }
+
+        let export_res = self.conn.query_row("SELECT sqlcipher_export('enk_backup')", [], |_| Ok(()));
+        let export_ok = match export_res {
+            Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(()),
+            Err(err) => Err(VaultError::Db(err)),
+        };
+
+        let _ = self.conn.execute("DETACH DATABASE enk_backup", []);
+
+        if let Err(err) = export_ok {
+            let _ = fs::remove_file(dest_path);
+            let _ = fs::remove_file(&dest_salt);
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600));
+        }
+
+        let name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.db");
+        self.log_audit("vault_backup", None, &format!("Created encrypted backup `{name}`"))?;
+        Ok(())
+    }
+
+    /// Rotate the vault master passphrase and companion `.salt` atomically using SQLCipher `PRAGMA rekey`.
+    pub fn rekey(&mut self, new_passphrase: &str) -> Result<(), VaultError> {
+        if new_passphrase.len() < 8 {
+            return Err(VaultError::InvalidArgument(
+                "new passphrase must be at least 8 characters".into(),
+            ));
+        }
+        let new_salt = crypto::generate_salt();
+        let new_hex_key = crypto::derive_sqlcipher_hex_key(new_passphrase.as_bytes(), &new_salt)?;
+        if new_hex_key.len() != 64 || !new_hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VaultError::InvalidArgument(
+                "derived key format invalid".into(),
+            ));
+        }
+
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn
+            .execute_batch(&format!("PRAGMA rekey = \"x'{}'\";", new_hex_key.as_str()))?;
+        crypto::write_salt_file_atomic(&self.path, &new_salt)?;
+        self.hex_key = new_hex_key;
+        self.log_audit("vault_rekey", None, "Rotated vault passphrase and salt")?;
         Ok(())
     }
 
@@ -472,6 +646,23 @@ impl Vault {
         Ok(profile)
     }
 
+    pub fn delete_profile(&self, profile_id: Uuid) -> Result<bool, VaultError> {
+        let affected = self.conn.execute(
+            "DELETE FROM profiles WHERE id = ?1",
+            params![profile_id.to_string()],
+        )?;
+        if affected > 0 {
+            self.log_audit(
+                "profile_delete",
+                Some(&profile_id.to_string()),
+                "Deleted profile and cascaded requests/messages",
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     // --- Gmail / Mailboxes ---
 
     pub fn upsert_mailbox(&self, mailbox: &MailboxConfig) -> Result<(), VaultError> {
@@ -527,6 +718,49 @@ impl Vault {
             Some(j) => Ok(Some(serde_json::from_str(&j)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn delete_mailbox(&mut self, mailbox_id: Uuid) -> Result<bool, VaultError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM mailboxes WHERE id = ?1",
+            params![mailbox_id.to_string()],
+        )?;
+        if affected == 0 {
+            return Ok(false);
+        }
+
+        // Clear any profile default_mailbox_id references pointing to the deleted mailbox.
+        let profile_jsons: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT payload_json FROM profiles")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let now = Utc::now();
+        for json in profile_jsons {
+            let mut profile: Profile = serde_json::from_str(&json)?;
+            if profile.default_mailbox_id == Some(mailbox_id) {
+                profile.default_mailbox_id = None;
+                profile.updated_at = now;
+                let updated_json = serde_json::to_string(&profile)?;
+                tx.execute(
+                    "UPDATE profiles SET payload_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![updated_json, now.to_rfc3339(), profile.id.to_string()],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO audit_events (event_type, entity_id, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "mailbox_delete",
+                mailbox_id.to_string(),
+                "Deleted mailbox and cleared profile defaults",
+                now.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // --- Brokers ---
@@ -709,6 +943,19 @@ impl Vault {
                     .map(|b| b.recheck_days)
                     .unwrap_or(180);
                 Some(now + chrono::Duration::days(i64::from(recheck_days)))
+            }
+            RequestStatus::Sent => {
+                let sla_days: u16 = conn
+                    .query_row(
+                        "SELECT payload_json FROM brokers WHERE id = ?1",
+                        params![broker_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|j| serde_json::from_str::<Broker>(&j).ok())
+                    .map(|b| b.expected_sla_days)
+                    .unwrap_or(30);
+                Some(now + chrono::Duration::days(i64::from(sla_days)))
             }
             RequestStatus::RecheckDue | RequestStatus::Queued => Some(now),
             RequestStatus::NonCompliant
@@ -924,6 +1171,130 @@ impl Vault {
         }
     }
 
+    /// Archive a verification-stage reply email and transition `verification_needed` -> `in_progress`.
+    pub fn record_verification_reply_email(
+        &mut self,
+        reference_code: &str,
+        sla_days: u16,
+        msg: &SentMessage,
+    ) -> Result<RemovalRequest, VaultError> {
+        let tx = self.conn.transaction()?;
+        let mut req = tx
+            .query_row(
+                "SELECT id, profile_id, broker_id, reference_code, status, attempt_count,
+                        last_sent_at, next_action_at, notes, created_at, updated_at
+                 FROM removal_requests WHERE reference_code = ?1",
+                params![reference_code],
+                Self::row_to_request,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::RecordNotFound(reference_code.to_string()))?;
+
+        if req.status != RequestStatus::VerificationNeeded {
+            return Err(VaultError::InvalidArgument(format!(
+                "request `{reference_code}` is in status `{}` (expected `verification_needed`)",
+                req.status
+            )));
+        }
+
+        let prev = req.status;
+        req.transition(
+            RequestStatus::InProgress,
+            Some(format!("Verification reply sent to {}", msg.recipient_email)),
+        )?;
+        req.next_action_at = Some(msg.sent_at + chrono::Duration::days(i64::from(sla_days)));
+
+        tx.execute(
+            "UPDATE removal_requests
+             SET status = ?1, next_action_at = ?2, notes = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                req.status.to_string(),
+                req.next_action_at.map(|d| d.to_rfc3339()),
+                req.notes,
+                req.updated_at.to_rfc3339(),
+                req.id.to_string(),
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO sent_messages
+             (id, request_id, profile_id, broker_id, mailbox_id, message_id, recipient_email,
+              subject, template_key, disclosure_stage, raw_eml, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                msg.id.to_string(),
+                msg.request_id.to_string(),
+                msg.profile_id.to_string(),
+                msg.broker_id,
+                msg.mailbox_id.to_string(),
+                msg.message_id,
+                msg.recipient_email,
+                msg.subject,
+                msg.template_key,
+                msg.disclosure_stage,
+                msg.raw_eml,
+                msg.sent_at.to_rfc3339(),
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO audit_events (event_type, entity_id, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "verification_reply_dispatched",
+                &req.reference_code,
+                format!(
+                    "{prev} -> in_progress (broker={}, template={}, msg_id={})",
+                    req.broker_id, msg.template_key, msg.message_id
+                ),
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(req)
+    }
+
+    /// Fetch a single archived sent `.eml` receipt by UUID.
+    pub fn get_sent_message(&self, id: Uuid) -> Result<Option<SentMessage>, VaultError> {
+        let parse_dt = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        };
+        self.conn
+            .query_row(
+                "SELECT id, request_id, profile_id, broker_id, mailbox_id,
+                        message_id, recipient_email, subject, template_key,
+                        disclosure_stage, raw_eml, sent_at
+                 FROM sent_messages WHERE id = ?1",
+                params![id.to_string()],
+                |row| {
+                    let id_s: String = row.get(0)?;
+                    let req_s: String = row.get(1)?;
+                    let prof_s: String = row.get(2)?;
+                    let mbox_s: String = row.get(4)?;
+                    let sent_s: String = row.get(11)?;
+                    Ok(SentMessage {
+                        id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::nil()),
+                        request_id: Uuid::parse_str(&req_s).unwrap_or_else(|_| Uuid::nil()),
+                        profile_id: Uuid::parse_str(&prof_s).unwrap_or_else(|_| Uuid::nil()),
+                        broker_id: row.get(3)?,
+                        mailbox_id: Uuid::parse_str(&mbox_s).unwrap_or_else(|_| Uuid::nil()),
+                        message_id: row.get(5)?,
+                        recipient_email: row.get(6)?,
+                        subject: row.get(7)?,
+                        template_key: row.get(8)?,
+                        disclosure_stage: row.get(9)?,
+                        raw_eml: row.get(10)?,
+                        sent_at: parse_dt(&sent_s),
+                    })
+                },
+            )
+            .optional()
+            .map_err(VaultError::Db)
+    }
+
     // --- IMAP Cursors & Received Replies ---
 
     pub fn get_imap_cursor(
@@ -977,13 +1348,14 @@ impl Vault {
     pub fn has_received_reply_uid(
         &self,
         mailbox_id: Uuid,
+        uidvalidity: u32,
         imap_uid: u32,
     ) -> Result<bool, VaultError> {
         let exists: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM received_replies WHERE mailbox_id = ?1 AND imap_uid = ?2",
-                params![mailbox_id.to_string(), imap_uid],
+                "SELECT id FROM received_replies WHERE mailbox_id = ?1 AND uidvalidity = ?2 AND imap_uid = ?3",
+                params![mailbox_id.to_string(), uidvalidity, imap_uid],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1089,14 +1461,15 @@ impl Vault {
         let tx = self.conn.transaction()?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO received_replies
-             (id, mailbox_id, imap_uid, message_id, in_reply_to, from_address, to_address,
+             (id, mailbox_id, uidvalidity, imap_uid, message_id, in_reply_to, from_address, to_address,
               subject, body_text, raw_eml, matched_request_id, matched_reference_code,
               matched_broker_id, classification, confidence, classifier_name,
               extracted_links_json, summary, received_at, processed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 reply.id.to_string(),
                 reply.mailbox_id.to_string(),
+                reply.uidvalidity,
                 reply.imap_uid,
                 reply.message_id,
                 reply.in_reply_to,
@@ -1386,31 +1759,32 @@ impl Vault {
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceivedReply> {
             let id_s: String = row.get(0)?;
             let mb_s: String = row.get(1)?;
-            let matched_id: Option<String> = row.get(10)?;
-            let links_json: String = row.get(16)?;
-            let rec_s: String = row.get(18)?;
-            let proc_s: String = row.get(19)?;
+            let matched_id: Option<String> = row.get(11)?;
+            let links_json: String = row.get(17)?;
+            let rec_s: String = row.get(19)?;
+            let proc_s: String = row.get(20)?;
             let extracted_links: Vec<String> =
                 serde_json::from_str(&links_json).unwrap_or_default();
             Ok(ReceivedReply {
                 id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::nil()),
                 mailbox_id: Uuid::parse_str(&mb_s).unwrap_or_else(|_| Uuid::nil()),
-                imap_uid: row.get(2)?,
-                message_id: row.get(3)?,
-                in_reply_to: row.get(4)?,
-                from_address: row.get(5)?,
-                to_address: row.get(6)?,
-                subject: row.get(7)?,
-                body_text: row.get(8)?,
-                raw_eml: row.get(9)?,
+                uidvalidity: row.get(2)?,
+                imap_uid: row.get(3)?,
+                message_id: row.get(4)?,
+                in_reply_to: row.get(5)?,
+                from_address: row.get(6)?,
+                to_address: row.get(7)?,
+                subject: row.get(8)?,
+                body_text: row.get(9)?,
+                raw_eml: row.get(10)?,
                 matched_request_id: matched_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                matched_reference_code: row.get(11)?,
-                matched_broker_id: row.get(12)?,
-                classification: row.get(13)?,
-                confidence: row.get(14)?,
-                classifier_name: row.get(15)?,
+                matched_reference_code: row.get(12)?,
+                matched_broker_id: row.get(13)?,
+                classification: row.get(14)?,
+                confidence: row.get(15)?,
+                classifier_name: row.get(16)?,
                 extracted_links,
-                summary: row.get(17)?,
+                summary: row.get(18)?,
                 received_at: parse_dt(&rec_s),
                 processed_at: parse_dt(&proc_s),
             })
@@ -1418,7 +1792,7 @@ impl Vault {
 
         if let Some(clf) = classification_filter {
             let mut stmt = self.conn.prepare(
-                "SELECT id, mailbox_id, imap_uid, message_id, in_reply_to, from_address,
+                "SELECT id, mailbox_id, uidvalidity, imap_uid, message_id, in_reply_to, from_address,
                         to_address, subject, body_text, raw_eml, matched_request_id,
                         matched_reference_code, matched_broker_id, classification, confidence,
                         classifier_name, extracted_links_json, summary, received_at, processed_at
@@ -1430,7 +1804,7 @@ impl Vault {
             rows.collect::<Result<Vec<_>, _>>().map_err(VaultError::Db)
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT id, mailbox_id, imap_uid, message_id, in_reply_to, from_address,
+                "SELECT id, mailbox_id, uidvalidity, imap_uid, message_id, in_reply_to, from_address,
                         to_address, subject, body_text, raw_eml, matched_request_id,
                         matched_reference_code, matched_broker_id, classification, confidence,
                         classifier_name, extracted_links_json, summary, received_at, processed_at
@@ -1880,6 +2254,7 @@ mod tests {
         let reply = ReceivedReply {
             id: Uuid::new_v4(),
             mailbox_id: mailbox.id,
+            uidvalidity: 1,
             imap_uid: 42,
             message_id: Some("<reply-42@acxiom.com>".into()),
             in_reply_to: None,
@@ -2091,5 +2466,235 @@ mod tests {
                 .status,
             RequestStatus::Queued
         );
+    }
+
+    #[test]
+    fn uidvalidity_reset_allows_reused_imap_uids_without_collision() {
+        let dir = tempdir().unwrap();
+        let mut vault = Vault::init(&dir.path().join("vault.db"), "test-pass").unwrap();
+        let mailbox =
+            MailboxConfig::gmail_app_password("Gmail", "uid@gmail.com", "abcd-efgh", 20);
+        vault.upsert_mailbox(&mailbox).unwrap();
+
+        let now = Utc::now();
+        let make_reply = |uidvalidity: u32, subj: &str| ReceivedReply {
+            id: Uuid::new_v4(),
+            mailbox_id: mailbox.id,
+            uidvalidity,
+            imap_uid: 7,
+            message_id: Some(format!("<msg-{uidvalidity}-7@broker.example>")),
+            in_reply_to: None,
+            from_address: "privacy@broker.example".into(),
+            to_address: Some("uid@gmail.com".into()),
+            subject: subj.into(),
+            body_text: "body".into(),
+            raw_eml: "raw".into(),
+            matched_request_id: None,
+            matched_reference_code: None,
+            matched_broker_id: None,
+            classification: "in_progress".into(),
+            confidence: 0.9,
+            classifier_name: "rule_based".into(),
+            extracted_links: vec![],
+            summary: subj.into(),
+            received_at: now,
+            processed_at: now,
+        };
+
+        vault
+            .record_received_reply(&make_reply(100, "epoch 1"), None)
+            .unwrap();
+        assert!(vault.has_received_reply_uid(mailbox.id, 100, 7).unwrap());
+        assert!(!vault.has_received_reply_uid(mailbox.id, 200, 7).unwrap());
+
+        vault
+            .record_received_reply(&make_reply(200, "epoch 2"), None)
+            .unwrap();
+        assert!(vault.has_received_reply_uid(mailbox.id, 200, 7).unwrap());
+        assert_eq!(vault.list_received_replies(None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v4_to_v5_migration_preserves_existing_replies() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v4.db");
+        let salt = crypto::create_salt_file(&db_path).unwrap();
+        let hex_key = crypto::derive_sqlcipher_hex_key(b"legacy-pass-123", &salt).unwrap();
+        let mailbox =
+            MailboxConfig::gmail_app_password("Legacy", "legacy@gmail.com", "abcd-efgh", 20);
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            Vault::apply_key_and_pragmas(&conn, &hex_key).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO meta (key, value) VALUES ('schema_version', '4');
+                CREATE TABLE mailboxes (
+                    id TEXT PRIMARY KEY, label TEXT NOT NULL, email_address TEXT NOT NULL UNIQUE,
+                    payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE removal_requests (
+                    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, broker_id TEXT NOT NULL,
+                    reference_code TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+                    attempt_count INTEGER NOT NULL DEFAULT 0, last_sent_at TEXT, next_action_at TEXT,
+                    notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE imap_cursors (
+                    mailbox_id TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL,
+                    last_uid INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(mailbox_id, folder)
+                );
+                CREATE TABLE received_replies (
+                    id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL, imap_uid INTEGER NOT NULL,
+                    message_id TEXT, in_reply_to TEXT, from_address TEXT NOT NULL, to_address TEXT,
+                    subject TEXT NOT NULL, body_text TEXT NOT NULL, raw_eml TEXT NOT NULL,
+                    matched_request_id TEXT, matched_reference_code TEXT, matched_broker_id TEXT,
+                    classification TEXT NOT NULL, confidence REAL NOT NULL, classifier_name TEXT NOT NULL,
+                    extracted_links_json TEXT NOT NULL, summary TEXT NOT NULL,
+                    received_at TEXT NOT NULL, processed_at TEXT NOT NULL,
+                    UNIQUE(mailbox_id, imap_uid)
+                );
+                "#,
+            )
+            .unwrap();
+            let mb_json = serde_json::to_string(&mailbox).unwrap();
+            conn.execute(
+                "INSERT INTO mailboxes VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![mailbox.id.to_string(), mailbox.label, mailbox.email_address, mb_json, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO imap_cursors VALUES (?1, 'INBOX', 555, 9, ?2)",
+                params![mailbox.id.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO received_replies VALUES (?1, ?2, 9, '<m9@x.com>', NULL, 'a@x.com', NULL, 'Subj', 'Body', 'Raw', NULL, NULL, NULL, 'removed', 0.9, 'rule_based', '[]', 'Sum', ?3, ?3)",
+                params![Uuid::new_v4().to_string(), mailbox.id.to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let upgraded = Vault::open(&db_path, "legacy-pass-123").unwrap();
+        let ver: String = upgraded
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, "5");
+        let replies = upgraded.list_received_replies(None, 10).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].uidvalidity, 555);
+        assert_eq!(replies[0].imap_uid, 9);
+    }
+
+    #[test]
+    fn backup_and_rekey_round_trip() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vault.db");
+        let backup_path = dir.path().join("backups/vault-backup.db");
+        let mut vault = Vault::init(&db_path, "old-strong-passphrase").unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Backup Test".into(),
+            aliases: vec![],
+            emails: vec!["backup@gmail.com".into()],
+            phones: vec![],
+            addresses: vec![],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        // Encrypted online backup opens with original passphrase and preserves data.
+        vault.backup_to(&backup_path).unwrap();
+        let backup_vault = Vault::open(&backup_path, "old-strong-passphrase").unwrap();
+        assert_eq!(backup_vault.list_profiles().unwrap().len(), 1);
+        assert_eq!(backup_vault.list_profiles().unwrap()[0].full_name, "Backup Test");
+        drop(backup_vault);
+
+        // Refuses to overwrite existing backup.
+        assert!(matches!(
+            vault.backup_to(&backup_path),
+            Err(VaultError::AlreadyExists(_))
+        ));
+
+        // Rekey rejects short passphrase, then succeeds and invalidates old passphrase.
+        assert!(matches!(
+            vault.rekey("short"),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        vault.rekey("new-strong-passphrase-2026").unwrap();
+        drop(vault);
+
+        assert!(matches!(
+            Vault::open(&db_path, "old-strong-passphrase"),
+            Err(VaultError::InvalidPassphrase)
+        ));
+        let reopened = Vault::open(&db_path, "new-strong-passphrase-2026").unwrap();
+        assert_eq!(reopened.list_profiles().unwrap()[0].full_name, "Backup Test");
+    }
+
+    #[test]
+    fn delete_mailbox_clears_profile_default_and_delete_profile_cascades() {
+        let dir = tempdir().unwrap();
+        let mut vault = Vault::init(&dir.path().join("vault.db"), "test-pass").unwrap();
+
+        let mailbox =
+            MailboxConfig::gmail_app_password("Shared", "shared@gmail.com", "secret-pw", 20);
+        vault.upsert_mailbox(&mailbox).unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Casey Delete".into(),
+            aliases: vec![],
+            emails: vec!["casey@gmail.com".into()],
+            phones: vec![],
+            addresses: vec![],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: Some(mailbox.id),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        let broker = Broker {
+            id: "acxiom".into(),
+            name: "Acxiom".into(),
+            domain: "acxiom.com".into(),
+            tier: Tier::Tier2RegisteredMinimal,
+            category: BrokerCategory::MarketingAggregator,
+            channels: vec![BrokerChannel::Email {
+                address: "privacy@acxiom.com".into(),
+            }],
+            required_fields: RequiredFields {
+                initial: vec![PiiField::FullName, PiiField::Email],
+                verification: vec![],
+            },
+            verification_methods: vec![],
+            honors_non_statutory_us: true,
+            expected_sla_days: 45,
+            recheck_days: 180,
+            sources: vec!["test".into()],
+            notes: None,
+        };
+        vault.upsert_brokers(&[broker]).unwrap();
+        vault
+            .queue_requests_for_tier(profile.id, Tier::Tier2RegisteredMinimal)
+            .unwrap();
+
+        assert!(vault.delete_mailbox(mailbox.id).unwrap());
+        assert!(!vault.delete_mailbox(mailbox.id).unwrap());
+        let p_after = vault.get_profile(profile.id).unwrap().unwrap();
+        assert!(p_after.default_mailbox_id.is_none());
+
+        assert!(vault.delete_profile(profile.id).unwrap());
+        assert!(vault.get_profile(profile.id).unwrap().is_none());
+        assert!(vault.list_requests(Some(profile.id), None).unwrap().is_empty());
     }
 }

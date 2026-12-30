@@ -18,6 +18,7 @@
           <th scope="col">Template</th>
           <th scope="col">Stage</th>
           <th scope="col">Subject</th>
+          <th scope="col">Receipt</th>
         </tr>
       </thead>
       <tbody>
@@ -29,6 +30,7 @@
           <td data-label="Template" class="mono">{{ m.template_key }}</td>
           <td data-label="Stage">{{ m.disclosure_stage }}</td>
           <td data-label="Subject">{{ m.subject }}</td>
+          <td data-label="Receipt"><a class="btn btn-sm" href="/messages/{{ m.id }}">View .eml</a></td>
         </tr>
         {% endfor %}
       </tbody>

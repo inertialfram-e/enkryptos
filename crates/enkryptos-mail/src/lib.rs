@@ -542,6 +542,116 @@ impl DispatchEngine {
 
         Ok(report)
     }
+
+    /// Preview or send a single request by reference code (used for verification-stage replies).
+    pub async fn dispatch_single_request(
+        &self,
+        vault: &mut Vault,
+        reference_code: &str,
+        explicit_mailbox_id: Option<Uuid>,
+        stage: DisclosureStage,
+        dry_run: bool,
+    ) -> Result<DispatchItemOutcome, MailError> {
+        let req = vault
+            .find_request_by_reference(reference_code)?
+            .ok_or_else(|| VaultError::RecordNotFound(reference_code.to_string()))?;
+        let profile = vault
+            .get_profile(req.profile_id)?
+            .ok_or(MailError::ProfileNotFound(req.profile_id))?;
+        let broker = vault
+            .get_broker(&req.broker_id)?
+            .ok_or_else(|| VaultError::RecordNotFound(req.broker_id.clone()))?;
+
+        let Some(recipient_email) = broker.primary_email() else {
+            return Ok(DispatchItemOutcome::SkippedWebFormOnly {
+                reference_code: req.reference_code,
+                broker_id: broker.id.clone(),
+                web_form_url: broker.primary_web_form().map(str::to_string),
+            });
+        };
+
+        let mailbox = resolve_mailbox(vault, &profile, explicit_mailbox_id)?;
+        let now: DateTime<Utc> = Utc::now();
+        let sent_last_24h = vault.count_sent_last_24h_for_mailbox(mailbox.id, now)?;
+        if sent_last_24h >= usize::from(mailbox.daily_send_limit) {
+            return Ok(DispatchItemOutcome::SkippedDailyCapReached {
+                reference_code: req.reference_code,
+                broker_id: broker.id,
+            });
+        }
+
+        let rendered = self
+            .templates
+            .render_request(&profile, &broker, &req, stage, now)?;
+        let prepared =
+            build_prepared_email(&mailbox, &profile, &broker, &req, recipient_email, &rendered)?;
+
+        if dry_run {
+            return Ok(DispatchItemOutcome::DryRunPreview {
+                reference_code: prepared.reference_code,
+                broker_id: prepared.broker_id,
+                recipient_email: prepared.recipient_email,
+                reply_to: prepared.reply_to_address,
+                subject: prepared.subject,
+                template_key: prepared.template_key,
+                disclosed_fields: prepared.disclosed_fields,
+                body_text: prepared.body_text,
+                preview_file: None,
+            });
+        }
+
+        match self.transport.send(&mailbox, &prepared).await {
+            Ok(()) => {
+                let sent_at = Utc::now();
+                let record = SentMessage {
+                    id: Uuid::new_v4(),
+                    request_id: req.id,
+                    profile_id: profile.id,
+                    broker_id: broker.id.clone(),
+                    mailbox_id: mailbox.id,
+                    message_id: prepared.message_id.clone(),
+                    recipient_email: prepared.recipient_email.clone(),
+                    subject: prepared.subject.clone(),
+                    template_key: prepared.template_key.clone(),
+                    disclosure_stage: prepared.disclosure_stage.as_str().to_string(),
+                    raw_eml: prepared.raw_eml.clone(),
+                    sent_at,
+                };
+                if req.status == RequestStatus::VerificationNeeded {
+                    vault.record_verification_reply_email(
+                        &req.reference_code,
+                        broker.expected_sla_days,
+                        &record,
+                    )?;
+                } else {
+                    vault.record_dispatched_email(
+                        &req.reference_code,
+                        broker.expected_sla_days,
+                        &record,
+                    )?;
+                }
+                tracing::info!(
+                    ref_code = %req.reference_code,
+                    broker = %broker.id,
+                    stage = %prepared.disclosure_stage.as_str(),
+                    "dispatched single deletion/verification email"
+                );
+                Ok(DispatchItemOutcome::Sent {
+                    reference_code: prepared.reference_code,
+                    broker_id: prepared.broker_id,
+                    recipient_email: prepared.recipient_email,
+                    message_id: prepared.message_id,
+                    template_key: prepared.template_key,
+                    disclosed_fields: prepared.disclosed_fields,
+                })
+            }
+            Err(err) => Ok(DispatchItemOutcome::Failed {
+                reference_code: prepared.reference_code,
+                broker_id: prepared.broker_id,
+                error: err.to_string(),
+            }),
+        }
+    }
 }
 
 fn resolve_mailbox(
@@ -842,5 +952,80 @@ mod tests {
         let next = updated.next_action_at.unwrap();
         assert!(next >= before + chrono::Duration::days(11));
         assert!(next <= before + chrono::Duration::days(13));
+    }
+
+    #[tokio::test]
+    async fn single_request_verification_dispatch_discloses_verification_fields_and_marks_in_progress()
+    {
+        let (_dir, mut vault, profile_id, _mailbox_id) = setup_test_vault(5);
+        let mock = Arc::new(RecordingMockTransport::default());
+        let engine = DispatchEngine::new(mock.clone());
+
+        let req = vault
+            .list_requests(Some(profile_id), Some(RequestStatus::Queued))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.broker_id == "acxiom")
+            .unwrap();
+        vault
+            .transition_request_by_ref(&req.reference_code, RequestStatus::Sent, None)
+            .unwrap();
+        vault
+            .transition_request_by_ref(
+                &req.reference_code,
+                RequestStatus::VerificationNeeded,
+                None,
+            )
+            .unwrap();
+
+        // Dry-run preview shows verification-only StreetAddress without mutating status.
+        let preview = engine
+            .dispatch_single_request(
+                &mut vault,
+                &req.reference_code,
+                None,
+                DisclosureStage::Verification,
+                true,
+            )
+            .await
+            .unwrap();
+        match preview {
+            DispatchItemOutcome::DryRunPreview {
+                disclosed_fields,
+                body_text,
+                ..
+            } => {
+                assert!(disclosed_fields.iter().any(|f| f == "street_address"));
+                assert!(body_text.contains("500 Private Lane"));
+            }
+            other => panic!("expected DryRunPreview, got {other:?}"),
+        }
+        assert_eq!(
+            vault
+                .find_request_by_reference(&req.reference_code)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequestStatus::VerificationNeeded
+        );
+
+        // Live send transitions VerificationNeeded -> InProgress and archives receipt.
+        let sent = engine
+            .dispatch_single_request(
+                &mut vault,
+                &req.reference_code,
+                None,
+                DisclosureStage::Verification,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sent, DispatchItemOutcome::Sent { .. }));
+        let updated = vault
+            .find_request_by_reference(&req.reference_code)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, RequestStatus::InProgress);
+        assert_eq!(vault.list_sent_messages(Some(&req.reference_code)).unwrap().len(), 1);
     }
 }

@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Email Receipt{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Archived Sent Email Receipt</h1>
+    <p class="lead">Raw RFC 5322 message retrieved from the encrypted SQLCipher vault.</p>
+  </div>
+  <a class="btn" href="/audit">Back to Audit</a>
+</div>
+
+<section class="card">
+  <h2>Message Metadata</h2>
+  <div class="pii-list">
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Broker</span>
+        <span class="pii-val">{{ broker_id }}</span>
+      </div>
+    </div>
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Recipient</span>
+        <span class="pii-val">{{ recipient_email }}</span>
+      </div>
+    </div>
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Subject</span>
+        <span class="pii-val">{{ subject }}</span>
+      </div>
+    </div>
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Template / Disclosure Stage</span>
+        <span class="pii-val">{{ template_key }} · {{ disclosure_stage }}</span>
+      </div>
+    </div>
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Sent At</span>
+        <span class="pii-val">{{ sent_at }}</span>
+      </div>
+    </div>
+    <div class="pii-row">
+      <div class="pii-meta">
+        <span class="pii-label">Message-ID</span>
+        <span class="pii-val">{{ message_id }}</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <h2>Raw RFC 5322 (.eml)</h2>
+    <div class="copy">
+      <button type="button" class="copy-button" command="--copy" commandfor="raw-eml">
+        <span class="icon-copy" aria-hidden="true">Copy .eml</span>
+        <span class="icon-check" aria-hidden="true">Copied</span>
+      </button>
+      <span class="tip" role="status" aria-live="polite"></span>
+    </div>
+  </div>
+  <pre id="raw-eml">{{ raw_eml }}</pre>
+</section>
+{% endblock %}

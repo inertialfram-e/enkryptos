@@ -1,9 +1,9 @@
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use enkryptos_core::{
-    Address, Broker, BrokerCategory, BrokerChannel, Jurisdiction, MailboxConfig, PiiField, Profile,
-    RequestStatus, RequiredFields, Tier, VerificationMethod,
+    Address, AuthMechanism, Broker, BrokerCategory, BrokerChannel, Jurisdiction, MailboxConfig,
+    PiiField, Profile, RequestStatus, RequiredFields, Tier, VerificationMethod,
 };
-use enkryptos_vault::{ReceivedReply, Vault};
+use enkryptos_vault::{ReceivedReply, SentMessage, Vault};
 use enkryptos_web::{AppState, WebConfig, build_router};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use std::net::SocketAddr;
@@ -89,6 +89,7 @@ async fn web_dashboard_end_to_end_security_and_workflows() {
         let reply = ReceivedReply {
             id: Uuid::new_v4(),
             mailbox_id: mailbox.id,
+            uidvalidity: 1,
             imap_uid: 1,
             message_id: Some("<r1@beenverified.com>".into()),
             in_reply_to: None,
@@ -306,4 +307,430 @@ async fn web_dashboard_end_to_end_security_and_workflows() {
         .unwrap();
     assert_eq!(after_lock.status(), StatusCode::SEE_OTHER);
     assert_eq!(after_lock.headers().get("location").unwrap(), "/unlock");
+}
+
+#[tokio::test]
+async fn day2_crud_maintenance_csv_messages_verify_and_unlock_throttle() {
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("vault.db");
+    let passphrase = "day2-family-passphrase";
+
+    let (profile_id, mailbox_id, overdue_ref, verify_ref, sent_msg_id) = {
+        let mut vault = Vault::init(&vault_path, passphrase).unwrap();
+        let mailbox =
+            MailboxConfig::gmail_app_password("Primary Gmail", "family@gmail.com", "orig-pw-123", 20);
+        vault.upsert_mailbox(&mailbox).unwrap();
+
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            full_name: "Alex Tester".into(),
+            aliases: vec![],
+            emails: vec!["alex@gmail.com".into()],
+            phones: vec!["212-555-0101".into()],
+            addresses: vec![Address {
+                street: Some("42 Verification Way".into()),
+                city: "Brooklyn".into(),
+                state: "NY".into(),
+                postal_code: "11201".into(),
+                country: "US".into(),
+                is_current: true,
+            }],
+            jurisdiction: Jurisdiction::UsNewYork,
+            is_minor: false,
+            default_mailbox_id: Some(mailbox.id),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        vault.upsert_profile(&profile).unwrap();
+
+        let brokers = vec![
+            Broker {
+                id: "alpha-broker".into(),
+                name: "Alpha Broker".into(),
+                domain: "alpha.example".into(),
+                tier: Tier::Tier2RegisteredMinimal,
+                category: BrokerCategory::Other,
+                channels: vec![BrokerChannel::Email {
+                    address: "privacy@alpha.example".into(),
+                }],
+                required_fields: RequiredFields {
+                    initial: vec![PiiField::FullName, PiiField::Email, PiiField::State],
+                    verification: vec![PiiField::StreetAddress, PiiField::Phone],
+                },
+                verification_methods: vec![VerificationMethod::EmailLink],
+                honors_non_statutory_us: true,
+                expected_sla_days: 14,
+                recheck_days: 90,
+                sources: vec!["test".into()],
+                notes: None,
+            },
+            Broker {
+                id: "beta-broker".into(),
+                name: "Beta Broker".into(),
+                domain: "beta.example".into(),
+                tier: Tier::Tier2RegisteredMinimal,
+                category: BrokerCategory::Other,
+                channels: vec![BrokerChannel::Email {
+                    address: "privacy@beta.example".into(),
+                }],
+                required_fields: RequiredFields {
+                    initial: vec![PiiField::FullName, PiiField::Email, PiiField::State],
+                    verification: vec![PiiField::StreetAddress, PiiField::City, PiiField::PostalCode],
+                },
+                verification_methods: vec![VerificationMethod::EmailLink],
+                honors_non_statutory_us: true,
+                expected_sla_days: 14,
+                recheck_days: 90,
+                sources: vec!["test".into()],
+                notes: None,
+            },
+        ];
+        vault.upsert_brokers(&brokers).unwrap();
+        vault
+            .queue_requests_for_tier(profile.id, Tier::Tier2RegisteredMinimal)
+            .unwrap();
+        let reqs = vault.list_requests(Some(profile.id), None).unwrap();
+        let alpha_req = reqs.iter().find(|r| r.broker_id == "alpha-broker").unwrap();
+        let beta_req = reqs.iter().find(|r| r.broker_id == "beta-broker").unwrap();
+
+        let sent_msg_id = Uuid::new_v4();
+        let sent_msg = SentMessage {
+            id: sent_msg_id,
+            request_id: alpha_req.id,
+            profile_id: profile.id,
+            broker_id: "alpha-broker".into(),
+            mailbox_id: mailbox.id,
+            message_id: "<alpha-1@gmail.com>".into(),
+            recipient_email: "privacy@alpha.example".into(),
+            subject: "Data Deletion Request".into(),
+            template_key: "us_universal".into(),
+            disclosure_stage: "initial".into(),
+            raw_eml: "Subject: Test\r\n\r\nHello <script>alert('xss')</script>".into(),
+            sent_at: Utc::now() - Duration::days(30),
+        };
+        vault
+            .record_dispatched_email(&alpha_req.reference_code, 14, &sent_msg)
+            .unwrap();
+
+        vault
+            .transition_request_by_ref(&beta_req.reference_code, RequestStatus::Sent, None)
+            .unwrap();
+        vault
+            .transition_request_by_ref(
+                &beta_req.reference_code,
+                RequestStatus::VerificationNeeded,
+                Some("Broker requested address verification".into()),
+            )
+            .unwrap();
+
+        (
+            profile.id,
+            mailbox.id,
+            alpha_req.reference_code.clone(),
+            beta_req.reference_code.clone(),
+            sent_msg_id,
+        )
+    };
+
+    let make_cfg = || WebConfig {
+        vault_path: vault_path.clone(),
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        starter_brokers_dir: None,
+        session_timeout_secs: 1800,
+        secure_cookies: false,
+        llm_config: None,
+        scheduler: None,
+    };
+
+    let client = Client::builder().redirect(Policy::none()).build().unwrap();
+
+    // 1. Unlock throttle: 3 failures return 401; 4th attempt returns 429 with Retry-After >= 1.
+    let throttle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let throttle_base = format!("http://{}", throttle_listener.local_addr().unwrap());
+    let throttle_app = build_router(AppState::new(make_cfg()));
+    tokio::spawn(async move {
+        axum::serve(throttle_listener, throttle_app).await.unwrap();
+    });
+
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("{throttle_base}/unlock"))
+            .form(&[("passphrase", "wrong-passphrase")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let throttled = client
+        .post(format!("{throttle_base}/unlock"))
+        .form(&[("passphrase", passphrase)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = throttled
+        .headers()
+        .get("retry-after")
+        .expect("Retry-After header present")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+
+    // 2. Fresh AppState instance to exercise Day-2 workflows without sleeping for backoff.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_router(AppState::new(make_cfg()));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let unlock = client
+        .post(format!("{base}/unlock"))
+        .form(&[("passphrase", passphrase)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock.status(), StatusCode::SEE_OTHER);
+    let cookie = extract_cookie_pair(unlock.headers().get("set-cookie").unwrap().to_str().unwrap());
+    let dash_html = client
+        .get(format!("{base}/"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = extract_csrf(&dash_html);
+
+    // 3. Profile edit page + update POST.
+    let edit_prof_page = client
+        .get(format!("{base}/profiles/{profile_id}/edit"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_prof_page.status(), StatusCode::OK);
+    assert!(edit_prof_page.text().await.unwrap().contains("Alex Tester"));
+
+    let update_prof = client
+        .post(format!("{base}/profiles/{profile_id}"))
+        .header("cookie", &cookie)
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("full_name", "Alex Updated"),
+            ("emails", "alex@gmail.com\nalex2@gmail.com"),
+            ("phones", "212-555-0101"),
+            ("aliases", "A. Tester"),
+            ("street", "42 Verification Way"),
+            ("city", "Brooklyn"),
+            ("state", "NY"),
+            ("postal_code", "11201"),
+            ("previous_addresses", "10 Old St | Albany | NY | 12207"),
+            ("jurisdiction", "US-NY"),
+            ("is_minor", "true"),
+            ("default_mailbox_id", &mailbox_id.to_string()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_prof.status(), StatusCode::SEE_OTHER);
+
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        let prof = vault.get_profile(profile_id).unwrap().unwrap();
+        assert_eq!(prof.full_name, "Alex Updated");
+        assert_eq!(prof.emails, vec!["alex@gmail.com", "alex2@gmail.com"]);
+        assert_eq!(prof.aliases, vec!["A. Tester"]);
+        assert_eq!(prof.addresses.len(), 2);
+        assert_eq!(prof.addresses[1].city, "Albany");
+        assert!(prof.is_minor);
+    }
+
+    // 4. Mailbox edit page + blank password keeps secret + non-empty password rotates secret.
+    let edit_mb_page = client
+        .get(format!("{base}/mailboxes/{mailbox_id}/edit"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_mb_page.status(), StatusCode::OK);
+
+    let keep_pw = client
+        .post(format!("{base}/mailboxes/{mailbox_id}"))
+        .header("cookie", &cookie)
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("label", "Renamed Gmail"),
+            ("email", "family@gmail.com"),
+            ("daily_limit", "15"),
+            ("use_plus_addressing", "true"),
+            ("app_password", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep_pw.status(), StatusCode::SEE_OTHER);
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        let mb = vault.get_mailbox(mailbox_id).unwrap().unwrap();
+        assert_eq!(mb.label, "Renamed Gmail");
+        assert_eq!(mb.daily_send_limit, 15);
+        match &mb.auth {
+            AuthMechanism::AppPassword { secret } => assert_eq!(secret, "orig-pw-123"),
+            other => panic!("unexpected auth: {other:?}"),
+        }
+    }
+
+    let rotate_pw = client
+        .post(format!("{base}/mailboxes/{mailbox_id}"))
+        .header("cookie", &cookie)
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("label", "Renamed Gmail"),
+            ("email", "family@gmail.com"),
+            ("daily_limit", "15"),
+            ("use_plus_addressing", "true"),
+            ("app_password", "rotated-pw-999"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_pw.status(), StatusCode::SEE_OTHER);
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        let mb = vault.get_mailbox(mailbox_id).unwrap().unwrap();
+        match &mb.auth {
+            AuthMechanism::AppPassword { secret } => assert_eq!(secret, "rotated-pw-999"),
+            other => panic!("unexpected auth: {other:?}"),
+        }
+    }
+
+    // 5. Manual lifecycle maintenance marks overdue request.
+    let maint = client
+        .post(format!("{base}/actions/maintain"))
+        .header("cookie", &cookie)
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(maint.status(), StatusCode::SEE_OTHER);
+    let maint_loc = maint.headers().get("location").unwrap().to_str().unwrap();
+    assert!(maint_loc.contains("overdue%3D1") || maint_loc.contains("overdue=1"), "loc={maint_loc}");
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        let req = vault
+            .find_request_by_reference(&overdue_ref)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.status, RequestStatus::Overdue);
+    }
+
+    // 6. CA CPPA CSV multipart upload (bad CSRF -> 403, valid CSRF -> 303 & imports broker).
+    let build_multipart = |token: &str, csv: &str| {
+        format!(
+            "--ENKBOUNDARY\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{token}\r\n--ENKBOUNDARY\r\nContent-Disposition: form-data; name=\"csv_file\"; filename=\"cppa.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv}\r\n--ENKBOUNDARY--\r\n"
+        )
+    };
+    let sample_csv =
+        "Data Broker Name,Email Address,Website URL\nAcme Test Broker,privacy@acmetest.example,https://acmetest.example/optout\n";
+
+    let bad_csv_csrf = client
+        .post(format!("{base}/brokers/import-ca-csv"))
+        .header("cookie", &cookie)
+        .header("content-type", "multipart/form-data; boundary=ENKBOUNDARY")
+        .body(build_multipart("wrong-csrf", sample_csv))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csv_csrf.status(), StatusCode::FORBIDDEN);
+
+    let ok_csv = client
+        .post(format!("{base}/brokers/import-ca-csv"))
+        .header("cookie", &cookie)
+        .header("content-type", "multipart/form-data; boundary=ENKBOUNDARY")
+        .body(build_multipart(&csrf, sample_csv))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_csv.status(), StatusCode::SEE_OTHER);
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        assert!(vault.get_broker("acme-test-broker").unwrap().is_some());
+    }
+
+    // 7. Audit page links to /messages/{id} and raw .eml is HTML-escaped.
+    let audit_html = client
+        .get(format!("{base}/audit"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(audit_html.contains(&format!("/messages/{sent_msg_id}")));
+
+    let msg_resp = client
+        .get(format!("{base}/messages/{sent_msg_id}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::OK);
+    let msg_html = msg_resp.text().await.unwrap();
+    assert!(!msg_html.contains("<script>alert('xss')</script>"));
+    assert!(msg_html.contains("&lt;script&gt;"));
+
+    // 8. Verification-stage preview renders verify-send form and verification PII without mutating status.
+    let preview_resp = client
+        .post(format!("{base}/requests/{verify_ref}/verify-preview"))
+        .header("cookie", &cookie)
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let preview_html = preview_resp.text().await.unwrap();
+    assert!(preview_html.contains(&format!("/requests/{verify_ref}/verify-send")));
+    assert!(preview_html.contains("42 Verification Way"));
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        let req = vault
+            .find_request_by_reference(&verify_ref)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.status, RequestStatus::VerificationNeeded);
+    }
+
+    // 9. Delete mailbox clears profile default_mailbox_id; delete profile removes profile.
+    let del_mb = client
+        .post(format!("{base}/mailboxes/{mailbox_id}/delete"))
+        .header("cookie", &cookie)
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_mb.status(), StatusCode::SEE_OTHER);
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        assert!(vault.get_mailbox(mailbox_id).unwrap().is_none());
+        let prof = vault.get_profile(profile_id).unwrap().unwrap();
+        assert!(prof.default_mailbox_id.is_none());
+    }
+
+    let del_prof = client
+        .post(format!("{base}/profiles/{profile_id}/delete"))
+        .header("cookie", &cookie)
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_prof.status(), StatusCode::SEE_OTHER);
+    {
+        let vault = Vault::open(&vault_path, passphrase).unwrap();
+        assert!(vault.get_profile(profile_id).unwrap().is_none());
+    }
 }

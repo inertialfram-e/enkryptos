@@ -59,6 +59,7 @@ pub struct AppState {
     pub config: Arc<WebConfig>,
     pub vault: Arc<Mutex<Option<Vault>>>,
     pub sessions: Arc<RwLock<HashMap<String, Session>>>,
+    pub unlock_throttle: Arc<Mutex<security::UnlockThrottle>>,
     pub templates: Arc<Environment<'static>>,
 }
 
@@ -97,11 +98,27 @@ impl AppState {
             include_str!("../templates/dispatch_preview.html"),
         )
         .expect("valid dispatch_preview.html");
+        env.add_template(
+            "profile_edit.html",
+            include_str!("../templates/profile_edit.html"),
+        )
+        .expect("valid profile_edit.html");
+        env.add_template(
+            "mailbox_edit.html",
+            include_str!("../templates/mailbox_edit.html"),
+        )
+        .expect("valid mailbox_edit.html");
+        env.add_template(
+            "message_detail.html",
+            include_str!("../templates/message_detail.html"),
+        )
+        .expect("valid message_detail.html");
 
         Self {
             config: Arc::new(config),
             vault: Arc::new(Mutex::new(initial_vault)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            unlock_throttle: Arc::new(Mutex::new(security::UnlockThrottle::default())),
             templates: Arc::new(env),
         }
     }
@@ -139,10 +156,22 @@ pub fn build_router(state: AppState) -> Router {
             "/requests/{reference_code}/transition",
             post(routes::request_transition_post),
         )
+        .route(
+            "/requests/{reference_code}/verify-preview",
+            post(routes::request_verify_preview_post),
+        )
+        .route(
+            "/requests/{reference_code}/verify-send",
+            post(routes::request_verify_send_post),
+        )
         .route("/checklist", get(routes::checklist_page))
         .route("/checklist/toggle", post(routes::checklist_toggle_post))
         .route("/audit", get(routes::audit_page))
+        .route("/messages/{id}", get(routes::message_detail_get))
         .route("/profiles", post(routes::profile_create_post))
+        .route("/profiles/{id}/edit", get(routes::profile_edit_get))
+        .route("/profiles/{id}", post(routes::profile_update_post))
+        .route("/profiles/{id}/delete", post(routes::profile_delete_post))
         .route(
             "/profiles/assign-mailbox",
             post(routes::profile_assign_mailbox_form_post),
@@ -152,10 +181,18 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::profile_assign_mailbox_path_post),
         )
         .route("/mailboxes", post(routes::mailbox_create_post))
+        .route("/mailboxes/{id}/edit", get(routes::mailbox_edit_get))
+        .route("/mailboxes/{id}", post(routes::mailbox_update_post))
+        .route("/mailboxes/{id}/delete", post(routes::mailbox_delete_post))
         .route(
             "/brokers/import-starter",
             post(routes::import_starter_brokers_post),
         )
+        .route(
+            "/brokers/import-ca-csv",
+            post(routes::import_ca_csv_post),
+        )
+        .route("/actions/maintain", post(routes::maintain_post))
         .route(
             "/actions/dispatch-dry-run",
             post(routes::dispatch_dry_run_post),
@@ -163,7 +200,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/actions/dispatch-live", post(routes::dispatch_live_post))
         .route("/actions/poll", post(routes::poll_gmail_post))
         .layer(middleware::from_fn(security::security_headers_middleware))
-        .layer(RequestBodyLimitLayer::new(256 * 1024))
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

@@ -177,3 +177,39 @@ fn attach_security_headers(headers: &mut HeaderMap, is_asset: bool) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 }
+
+/// Exponential backoff throttle for repeated failed `/unlock` passphrase attempts.
+#[derive(Debug, Default)]
+pub struct UnlockThrottle {
+    failed_attempts: u32,
+    locked_until: Option<tokio::time::Instant>,
+}
+
+impl UnlockThrottle {
+    /// Returns `Some(retry_after_secs)` if unlock attempts are currently throttled.
+    pub fn check(&self, now: tokio::time::Instant) -> Option<u64> {
+        let until = self.locked_until?;
+        if now < until {
+            let secs = until.duration_since(now).as_secs();
+            Some(secs.max(1))
+        } else {
+            None
+        }
+    }
+
+    /// Record a failed passphrase attempt; triggers 2s, 4s, 8s, 16s, 30s backoff at >= 3 failures.
+    pub fn record_failure(&mut self, now: tokio::time::Instant) {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= 3 {
+            let shift = (self.failed_attempts - 3).min(4);
+            let secs = (2u64 << shift).min(30);
+            self.locked_until = Some(now + std::time::Duration::from_secs(secs));
+        }
+    }
+
+    /// Clear backoff state after a successful unlock.
+    pub fn reset(&mut self) {
+        self.failed_attempts = 0;
+        self.locked_until = None;
+    }
+}

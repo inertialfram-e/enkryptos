@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Edit Mailbox{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Edit Gmail Mailbox</h1>
+    <p class="lead">Update mailbox settings, daily send cap, plus-addressing, or rotate the encrypted 2FA App Password.</p>
+  </div>
+  <a class="btn" href="/">Back to Overview</a>
+</div>
+
+<form method="post" action="/mailboxes/{{ mailbox_id }}" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+  <fieldset>
+    <legend>Mailbox Settings</legend>
+    <div class="form-grid">
+      <div class="field">
+        <label for="edit_mb_label">Label</label>
+        <input id="edit_mb_label" name="label" type="text" required value="{{ label }}">
+      </div>
+      <div class="field">
+        <label for="edit_mb_email">Gmail Address</label>
+        <input id="edit_mb_email" name="email" type="email" required autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" value="{{ email_address }}">
+      </div>
+      <div class="field">
+        <label for="edit_mb_limit">Daily Cap (1–100)</label>
+        <input id="edit_mb_limit" name="daily_limit" type="number" min="1" max="100" required value="{{ daily_send_limit }}">
+      </div>
+    </div>
+    <label class="checkbox-row">
+      <input type="checkbox" name="use_plus_addressing" value="true" {% if use_plus_addressing %}checked{% endif %}>
+      <span>Use Gmail plus-addressing in Reply-To (<code>user+enk-broker@gmail.com</code>)</span>
+    </label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Rotate 2FA App Password (Optional)</legend>
+    <div class="field">
+      <label for="edit_mb_pw">New App Password</label>
+      <input id="edit_mb_pw" name="app_password" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing encrypted App Password">
+      <span class="field-help">Stored encrypted inside SQLCipher. Leaving this blank preserves the current secret.</span>
+    </div>
+  </fieldset>
+
+  <div class="actions-row">
+    <button type="submit" class="btn btn-primary">Save Mailbox Changes</button>
+    <button type="button" class="btn btn-danger" commandfor="delete-mailbox-dialog" command="show-modal">Delete Mailbox</button>
+  </div>
+</form>
+
+<dialog id="delete-mailbox-dialog" aria-labelledby="delete-mailbox-title">
+  <h2 id="delete-mailbox-title">Delete mailbox "{{ label }}"?</h2>
+  <p>This removes the mailbox and its synced replies from the encrypted vault, and clears any profile default-mailbox reference pointing to it.</p>
+  <form method="post" action="/mailboxes/{{ mailbox_id }}/delete" class="actions-row">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="button" class="btn" commandfor="delete-mailbox-dialog" command="close">Cancel</button>
+    <button type="submit" class="btn btn-danger">Permanently Delete</button>
+  </form>
+</dialog>
+{% endblock %}

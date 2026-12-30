@@ -27,6 +27,24 @@
   </div>
 </div>
 
+{% if verify_send_ref %}
+<section class="card" aria-labelledby="verify-confirm-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="verify-confirm-heading">Confirm Verification Reply</h2>
+      <p class="muted">
+        Sending will disclose the verification-stage PII fields listed below for
+        <span class="mono">{{ verify_send_ref }}</span> and transition the request to <code>in_progress</code>.
+      </p>
+    </div>
+    <form method="post" action="/requests/{{ verify_send_ref }}/verify-send" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-primary">Send Verification Reply via Gmail</button>
+    </form>
+  </div>
+</section>
+{% endif %}
+
 {% if items %}
   {% for item in items %}
   <article class="card">

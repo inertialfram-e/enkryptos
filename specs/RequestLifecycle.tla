@@ -1,14 +1,15 @@
 -------------------------- MODULE RequestLifecycle --------------------------
 (***************************************************************************)
 (* Models Enkryptos removal-request lifecycle transitions, per-mailbox 24h *)
-(* daily send limits, atomic EML archive counts, and idempotent IMAP UID   *)
-(* reply ingestion.                                                        *)
+(* daily send limits, atomic EML archive counts, verification replies,     *)
+(* and idempotent (uidvalidity, uid) IMAP reply ingestion.                 *)
 (*                                                                         *)
 (* Mirrors:                                                                *)
 (*   - crates/enkryptos-core/src/models.rs (RequestStatus::can_transition_to) *)
 (*   - crates/enkryptos-mail/src/lib.rs    (DispatchEngine)                *)
 (*   - crates/enkryptos-mail/src/imap.rs   (ReplySyncEngine)               *)
 (*   - crates/enkryptos-vault/src/db.rs    (record_dispatched_email,       *)
+(*                                          record_verification_reply_email, *)
 (*                                          record_received_reply)         *)
 (***************************************************************************)
 EXTENDS Integers
@@ -17,7 +18,8 @@ CONSTANTS
     Requests,
     DailyLimit,
     MaxAttempts,
-    MaxUid
+    MaxUid,
+    MaxUidValidity
 
 VARIABLES
     status,
@@ -26,9 +28,10 @@ VARIABLES
     sentCount,
     seenUids,
     cursorUid,
+    cursorUidValidity,
     replyAppliedCount
 
-vars == <<status, attempts, sentToday, sentCount, seenUids, cursorUid, replyAppliedCount>>
+vars == <<status, attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Statuses == {
     "queued",
@@ -54,6 +57,8 @@ ReplySuggestedStatuses == {
 }
 
 Uids == 1..MaxUid
+UidValidities == 1..MaxUidValidity
+UidKeys == UidValidities \X Uids
 
 Max(a, b) == IF a >= b THEN a ELSE b
 
@@ -76,9 +81,10 @@ TypeOK ==
     /\ attempts \in [Requests -> 0..MaxAttempts]
     /\ sentToday \in 0..DailyLimit
     /\ sentCount \in [Requests -> 0..MaxAttempts]
-    /\ seenUids \subseteq Uids
+    /\ seenUids \subseteq UidKeys
     /\ cursorUid \in 0..MaxUid
-    /\ replyAppliedCount \in [Uids -> 0..1]
+    /\ cursorUidValidity \in UidValidities
+    /\ replyAppliedCount \in [UidKeys -> 0..1]
 
 Init ==
     /\ status = [r \in Requests |-> "queued"]
@@ -87,7 +93,8 @@ Init ==
     /\ sentCount = [r \in Requests |-> 0]
     /\ seenUids = {}
     /\ cursorUid = 0
-    /\ replyAppliedCount = [u \in Uids |-> 0]
+    /\ cursorUidValidity = 1
+    /\ replyAppliedCount = [k \in UidKeys |-> 0]
 
 (* Atomic live SMTP dispatch + SQLCipher sent_messages insert + status -> sent. *)
 DispatchLive(r) ==
@@ -98,49 +105,68 @@ DispatchLive(r) ==
     /\ attempts' = [attempts EXCEPT ![r] = @ + 1]
     /\ sentCount' = [sentCount EXCEPT ![r] = @ + 1]
     /\ sentToday' = sentToday + 1
-    /\ UNCHANGED <<seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
-(* Atomic record_received_reply: duplicate IMAP UIDs are ignored after INSERT OR IGNORE. *)
+(* Atomic verification-stage reply: verification_needed -> in_progress under daily cap. *)
+DispatchVerificationReply(r) ==
+    /\ status[r] = "verification_needed"
+    /\ sentToday < DailyLimit
+    /\ status' = [status EXCEPT ![r] = "in_progress"]
+    /\ sentToday' = sentToday + 1
+    /\ UNCHANGED <<attempts, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+
+(* IMAP server resets folder UIDVALIDITY; cursor resets to 0 for the new epoch. *)
+UidValidityReset ==
+    /\ cursorUidValidity < MaxUidValidity
+    /\ cursorUidValidity' = cursorUidValidity + 1
+    /\ cursorUid' = 0
+    /\ UNCHANGED <<status, attempts, sentToday, sentCount, seenUids, replyAppliedCount>>
+
+(* Atomic record_received_reply: duplicate (uidvalidity, uid) keys are ignored. *)
 IngestImapReply(r, uid, suggested) ==
-    /\ cursorUid' = Max(cursorUid, uid)
-    /\ IF uid \in seenUids
-       THEN UNCHANGED <<status, attempts, sentToday, sentCount, seenUids, replyAppliedCount>>
-       ELSE /\ seenUids' = seenUids \cup {uid}
-            /\ IF status[r] # suggested /\ CanTransition(status[r], suggested)
-               THEN /\ status' = [status EXCEPT ![r] = suggested]
-                    /\ replyAppliedCount' = [replyAppliedCount EXCEPT ![uid] = @ + 1]
-               ELSE UNCHANGED <<status, replyAppliedCount>>
-            /\ UNCHANGED <<attempts, sentToday, sentCount>>
+    LET key == <<cursorUidValidity, uid>>
+    IN
+        /\ cursorUid' = Max(cursorUid, uid)
+        /\ IF key \in seenUids
+           THEN UNCHANGED <<status, attempts, sentToday, sentCount, seenUids, cursorUidValidity, replyAppliedCount>>
+           ELSE /\ seenUids' = seenUids \cup {key}
+                /\ IF status[r] # suggested /\ CanTransition(status[r], suggested)
+                   THEN /\ status' = [status EXCEPT ![r] = suggested]
+                        /\ replyAppliedCount' = [replyAppliedCount EXCEPT ![key] = @ + 1]
+                   ELSE UNCHANGED <<status, replyAppliedCount>>
+                /\ UNCHANGED <<attempts, sentToday, sentCount, cursorUidValidity>>
 
 MarkOverdue(r) ==
     /\ status[r] \in {"sent", "verification_needed", "in_progress"}
     /\ status' = [status EXCEPT ![r] = "overdue"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 MarkNonCompliant(r) ==
     /\ status[r] = "overdue"
     /\ status' = [status EXCEPT ![r] = "non_compliant"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 ScheduleRecheck(r) ==
     /\ status[r] \in {"removed", "no_record"}
     /\ status' = [status EXCEPT ![r] = "recheck_due"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Requeue(r) ==
     /\ status[r] \in {"recheck_due", "bounced", "jurisdiction_restricted"}
     /\ status' = [status EXCEPT ![r] = "queued"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 DayRollover ==
     /\ sentToday > 0
     /\ sentToday' = 0
-    /\ UNCHANGED <<status, attempts, sentCount, seenUids, cursorUid, replyAppliedCount>>
+    /\ UNCHANGED <<status, attempts, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Next ==
     \/ DayRollover
+    \/ UidValidityReset
     \/ \E r \in Requests :
         \/ DispatchLive(r)
+        \/ DispatchVerificationReply(r)
         \/ MarkOverdue(r)
         \/ MarkNonCompliant(r)
         \/ ScheduleRecheck(r)
@@ -160,12 +186,12 @@ NonQueuedRequiresPriorSend ==
     \A r \in Requests : status[r] # "queued" => attempts[r] >= 1
 
 ImapUidAppliedAtMostOnce ==
-    \A u \in Uids :
-        /\ replyAppliedCount[u] <= 1
-        /\ (replyAppliedCount[u] > 0 => u \in seenUids)
+    \A k \in UidKeys :
+        /\ replyAppliedCount[k] <= 1
+        /\ (replyAppliedCount[k] > 0 => k \in seenUids)
 
-CursorCoversSeenUids ==
-    \A u \in seenUids : u <= cursorUid
+CursorCoversCurrentValidityUids ==
+    \A k \in seenUids : k[1] = cursorUidValidity => k[2] <= cursorUid
 
 (* Temporal Action Property *)
 AlwaysValidTransition ==

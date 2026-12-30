@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}Edit Profile{% endblock %}
+{% block content %}
+<div class="card-header">
+  <div>
+    <h1>Edit Family Profile</h1>
+    <p class="lead">Update identity details, previous addresses, jurisdiction, and default Gmail mailbox.</p>
+  </div>
+  <a class="btn" href="/">Back to Overview</a>
+</div>
+
+<form method="post" action="/profiles/{{ profile_id }}" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+  <fieldset>
+    <legend>Identity &amp; Contact</legend>
+    <div class="form-grid">
+      <div class="field">
+        <label for="edit_full_name">Full Name</label>
+        <input id="edit_full_name" name="full_name" type="text" required autocomplete="name" value="{{ full_name }}">
+      </div>
+      <div class="field">
+        <label for="edit_emails">Emails</label>
+        <textarea id="edit_emails" name="emails" rows="3" required autocorrect="off" autocapitalize="none" spellcheck="false">{{ emails_text }}</textarea>
+        <span class="field-help">One email per line or comma-separated. First email is primary.</span>
+      </div>
+      <div class="field">
+        <label for="edit_phones">Phone Numbers</label>
+        <textarea id="edit_phones" name="phones" rows="2">{{ phones_text }}</textarea>
+        <span class="field-help">Optional, one per line or comma-separated.</span>
+      </div>
+      <div class="field">
+        <label for="edit_aliases">Aliases / Former Names</label>
+        <textarea id="edit_aliases" name="aliases" rows="2">{{ aliases_text }}</textarea>
+        <span class="field-help">Optional maiden or former names, one per line.</span>
+      </div>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Addresses</legend>
+    <div class="form-grid">
+      <div class="field">
+        <label for="edit_street">Current Street Address</label>
+        <input id="edit_street" name="street" type="text" autocomplete="street-address" value="{{ street }}">
+      </div>
+      <div class="field">
+        <label for="edit_city">City</label>
+        <input id="edit_city" name="city" type="text" required autocomplete="address-level2" value="{{ city }}">
+      </div>
+      <div class="field">
+        <label for="edit_state">State</label>
+        <input id="edit_state" name="state" type="text" required maxlength="2" autocomplete="address-level1" value="{{ state }}">
+      </div>
+      <div class="field">
+        <label for="edit_postal_code">Postal Code</label>
+        <input id="edit_postal_code" name="postal_code" type="text" required autocomplete="postal-code" value="{{ postal_code }}">
+      </div>
+    </div>
+    <div class="field">
+      <label for="edit_prev_addrs">Previous Addresses</label>
+      <textarea id="edit_prev_addrs" name="previous_addresses" rows="3">{{ previous_addresses }}</textarea>
+      <span class="field-help">Optional, one per line as Street | City | ST | ZIP.</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Jurisdiction &amp; Mailbox</legend>
+    <div class="form-grid">
+      <div class="field">
+        <label for="edit_jur">Jurisdiction</label>
+        <select id="edit_jur" name="jurisdiction">
+          <option value="US-NY" {% if jurisdiction == "US-NY" %}selected{% endif %}>US-NY (Universal / Minor CDPA)</option>
+          <option value="US-CA" {% if jurisdiction == "US-CA" %}selected{% endif %}>US-CA (CCPA/CPRA)</option>
+          <option value="EU-GDPR" {% if jurisdiction == "EU-GDPR" %}selected{% endif %}>EU (GDPR)</option>
+          <option value="UK-GDPR" {% if jurisdiction == "UK-GDPR" %}selected{% endif %}>UK (UK GDPR)</option>
+          {% if jurisdiction != "US-NY" and jurisdiction != "US-CA" and jurisdiction != "EU-GDPR" and jurisdiction != "UK-GDPR" %}
+          <option value="{{ jurisdiction }}" selected>{{ jurisdiction }}</option>
+          {% endif %}
+        </select>
+      </div>
+      <div class="field">
+        <label for="edit_mb">Default Gmail Mailbox</label>
+        <select id="edit_mb" name="default_mailbox_id">
+          <option value="" {% if not default_mailbox_id %}selected{% endif %}>Unassigned (auto if 1 mailbox)</option>
+          {% for mb in mailboxes %}
+          <option value="{{ mb.id }}" {% if default_mailbox_id == mb.id %}selected{% endif %}>{{ mb.label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <label class="checkbox-row">
+      <input type="checkbox" name="is_minor" value="true" {% if is_minor %}checked{% endif %}>
+      <span>Under 18 (NY Child Data Protection Act GBL Art. 39-FF)</span>
+    </label>
+  </fieldset>
+
+  <div class="actions-row">
+    <button type="submit" class="btn btn-primary">Save Profile Changes</button>
+    <button type="button" class="btn btn-danger" commandfor="delete-profile-dialog" command="show-modal">Delete Profile</button>
+  </div>
+</form>
+
+<dialog id="delete-profile-dialog" aria-labelledby="delete-profile-title">
+  <h2 id="delete-profile-title">Delete profile for {{ full_name }}?</h2>
+  <p>This permanently deletes the profile, its queued/tracked removal requests, sent receipts, and checklist records from the encrypted vault.</p>
+  <form method="post" action="/profiles/{{ profile_id }}/delete" class="actions-row">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="button" class="btn" commandfor="delete-profile-dialog" command="close">Cancel</button>
+    <button type="submit" class="btn btn-danger">Permanently Delete</button>
+  </form>
+</dialog>
+{% endblock %}

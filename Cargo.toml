@@ -29,7 +29,7 @@ anyhow = "1"
 argon2 = "0.5"
 async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
-axum = { version = "0.8", features = ["form", "query"] }
+axum = { version = "0.8", features = ["form", "query", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
