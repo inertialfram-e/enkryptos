@@ -51,7 +51,7 @@
 
 <dialog id="delete-mailbox-dialog" aria-labelledby="delete-mailbox-title">
   <h2 id="delete-mailbox-title">Delete mailbox "{{ label }}"?</h2>
-  <p>This removes the mailbox and its synced replies from the encrypted vault, and clears any profile default-mailbox reference pointing to it.</p>
+  <p>This permanently deletes the mailbox, its archived sent .eml receipts, and its synced replies from the encrypted vault, and clears any profile default-mailbox reference pointing to it.</p>
   <form method="post" action="/mailboxes/{{ mailbox_id }}/delete" class="actions-row">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="button" class="btn" commandfor="delete-mailbox-dialog" command="close">Cancel</button>

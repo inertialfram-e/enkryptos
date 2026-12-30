@@ -684,7 +684,19 @@ async fn day2_crud_maintenance_csv_messages_verify_and_unlock_throttle() {
     assert!(!msg_html.contains("<script>alert('xss')</script>"));
     assert!(msg_html.contains("&lt;script&gt;"));
 
-    // 8. Verification-stage preview renders verify-send form and verification PII without mutating status.
+    // 8. Verification-stage preview rejects Overdue request (303 -> /requests?error=...) and
+    //    renders verify-send form + verification PII for VerificationNeeded without mutating status.
+    let bad_preview = client
+        .post(format!("{base}/requests/{overdue_ref}/verify-preview"))
+        .header("cookie", &cookie)
+        .form(&[("csrf_token", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_preview.status(), StatusCode::SEE_OTHER);
+    let bad_loc = bad_preview.headers().get("location").unwrap().to_str().unwrap();
+    assert!(bad_loc.starts_with("/requests?error="), "loc={bad_loc}");
+
     let preview_resp = client
         .post(format!("{base}/requests/{verify_ref}/verify-preview"))
         .header("cookie", &cookie)

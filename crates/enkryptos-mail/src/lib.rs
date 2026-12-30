@@ -50,6 +50,12 @@ pub enum MailError {
     MailboxNotFound(Uuid),
     #[error("profile not found: {0}")]
     ProfileNotFound(Uuid),
+    #[error("request `{reference_code}` is in status `{current}` (expected {expected})")]
+    InvalidRequestState {
+        reference_code: String,
+        current: RequestStatus,
+        expected: &'static str,
+    },
     #[error("I/O error writing dry-run preview: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -555,6 +561,26 @@ impl DispatchEngine {
         let req = vault
             .find_request_by_reference(reference_code)?
             .ok_or_else(|| VaultError::RecordNotFound(reference_code.to_string()))?;
+        match stage {
+            DisclosureStage::Verification => {
+                if req.status != RequestStatus::VerificationNeeded {
+                    return Err(MailError::InvalidRequestState {
+                        reference_code: req.reference_code,
+                        current: req.status,
+                        expected: "verification_needed",
+                    });
+                }
+            }
+            DisclosureStage::Initial => {
+                if !matches!(req.status, RequestStatus::Queued | RequestStatus::Overdue) {
+                    return Err(MailError::InvalidRequestState {
+                        reference_code: req.reference_code,
+                        current: req.status,
+                        expected: "queued or overdue",
+                    });
+                }
+            }
+        }
         let profile = vault
             .get_profile(req.profile_id)?
             .ok_or(MailError::ProfileNotFound(req.profile_id))?;
@@ -967,6 +993,26 @@ mod tests {
             .into_iter()
             .find(|r| r.broker_id == "acxiom")
             .unwrap();
+
+        // Guard: Queued request cannot be sent via verification stage (no PII leak, no SMTP send).
+        let rejected_queued = engine
+            .dispatch_single_request(
+                &mut vault,
+                &req.reference_code,
+                None,
+                DisclosureStage::Verification,
+                false,
+            )
+            .await;
+        assert!(matches!(
+            rejected_queued,
+            Err(MailError::InvalidRequestState {
+                current: RequestStatus::Queued,
+                ..
+            })
+        ));
+        assert_eq!(mock.sent.lock().unwrap().len(), 0);
+
         vault
             .transition_request_by_ref(&req.reference_code, RequestStatus::Sent, None)
             .unwrap();
@@ -1021,11 +1067,31 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(sent, DispatchItemOutcome::Sent { .. }));
+        assert_eq!(mock.sent.lock().unwrap().len(), 1);
         let updated = vault
             .find_request_by_reference(&req.reference_code)
             .unwrap()
             .unwrap();
         assert_eq!(updated.status, RequestStatus::InProgress);
         assert_eq!(vault.list_sent_messages(Some(&req.reference_code)).unwrap().len(), 1);
+
+        // Guard: Duplicate verification submit on InProgress must fail before touching SMTP.
+        let rejected_dup = engine
+            .dispatch_single_request(
+                &mut vault,
+                &req.reference_code,
+                None,
+                DisclosureStage::Verification,
+                false,
+            )
+            .await;
+        assert!(matches!(
+            rejected_dup,
+            Err(MailError::InvalidRequestState {
+                current: RequestStatus::InProgress,
+                ..
+            })
+        ));
+        assert_eq!(mock.sent.lock().unwrap().len(), 1);
     }
 }

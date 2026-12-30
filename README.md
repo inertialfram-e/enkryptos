@@ -143,8 +143,8 @@ sudo ./deploy/install-lxc.sh
 Critical concurrency, lifecycle, PII-minimization, and URL-sanitization invariants are formally checked alongside the Rust workspace (configured via [`.formal-verify.json`](.formal-verify.json)):
 
 - **TLA+ (`specs/`):**
-  - `specs/RequestLifecycle.tla` / `.cfg` — Request state-machine edges, Gmail 24h daily cap (`DailyCapNeverExceeded`), archive-count agreement (`AttemptsMatchSentArchive`), verification-stage replies (`VerificationNeeded -> InProgress`), idempotent `(uidvalidity, imap_uid)` ingestion across `UIDVALIDITY` resets (`ImapUidAppliedAtMostOnce`), and cursor coverage.
-  - `specs/VaultSession.tla` / `.cfg` — Concurrent HTTP unlock/lock atomicity (`VaultLockedImpliesNoSessions`), active-session CSRF validity, revocation finality, and Fetch Metadata + auth enforcement (`ZeroUnauthorizedAccess`).
+  - `specs/RequestLifecycle.tla` / `.cfg` — Request state-machine edges, Gmail 24h daily cap (`DailyCapNeverExceeded`), exact sent-archive accounting (`ArchiveMatchesDispatches`), verification-stage replies (`VerificationNeeded -> InProgress`, `VerificationRequiresPriorSend`), idempotent `(uidvalidity, imap_uid)` ingestion across `UIDVALIDITY` resets (`ImapUidAppliedAtMostOnce`), and cursor coverage.
+  - `specs/VaultSession.tla` / `.cfg` — Concurrent HTTP unlock/lock atomicity (`VaultLockedImpliesNoSessions`), active-session CSRF validity, revocation finality, `UnlockThrottle` backoff consistency (`ThrottleConsistent`), and Fetch Metadata + auth enforcement (`ZeroUnauthorizedAccess`).
 - **Lean 4 (`proofs/`):**
   - `proofs/EnkryptosProofs/PiiMinimization.lean` — Verification-only fields never leak at `initial` disclosure; NY adults select `us_universal` and never claim CA/EU/UK/minor statutes.
   - `proofs/EnkryptosProofs/RequestStateMachine.lean` — Reflexivity, `queued` only exits to `sent`, `non_compliant` is absorbing, and `removed -> recheck_due -> queued` cycle.

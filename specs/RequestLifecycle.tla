@@ -18,12 +18,14 @@ CONSTANTS
     Requests,
     DailyLimit,
     MaxAttempts,
+    MaxVerifReplies,
     MaxUid,
     MaxUidValidity
 
 VARIABLES
     status,
     attempts,
+    verifSent,
     sentToday,
     sentCount,
     seenUids,
@@ -31,7 +33,7 @@ VARIABLES
     cursorUidValidity,
     replyAppliedCount
 
-vars == <<status, attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+vars == <<status, attempts, verifSent, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Statuses == {
     "queued",
@@ -79,8 +81,9 @@ CanTransition(from, to) ==
 TypeOK ==
     /\ status \in [Requests -> Statuses]
     /\ attempts \in [Requests -> 0..MaxAttempts]
+    /\ verifSent \in [Requests -> 0..MaxVerifReplies]
     /\ sentToday \in 0..DailyLimit
-    /\ sentCount \in [Requests -> 0..MaxAttempts]
+    /\ sentCount \in [Requests -> 0..(MaxAttempts + MaxVerifReplies)]
     /\ seenUids \subseteq UidKeys
     /\ cursorUid \in 0..MaxUid
     /\ cursorUidValidity \in UidValidities
@@ -89,6 +92,7 @@ TypeOK ==
 Init ==
     /\ status = [r \in Requests |-> "queued"]
     /\ attempts = [r \in Requests |-> 0]
+    /\ verifSent = [r \in Requests |-> 0]
     /\ sentToday = 0
     /\ sentCount = [r \in Requests |-> 0]
     /\ seenUids = {}
@@ -105,22 +109,25 @@ DispatchLive(r) ==
     /\ attempts' = [attempts EXCEPT ![r] = @ + 1]
     /\ sentCount' = [sentCount EXCEPT ![r] = @ + 1]
     /\ sentToday' = sentToday + 1
-    /\ UNCHANGED <<seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<verifSent, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
-(* Atomic verification-stage reply: verification_needed -> in_progress under daily cap. *)
+(* Atomic verification-stage reply: inserts into sent_messages without incrementing attempt_count. *)
 DispatchVerificationReply(r) ==
     /\ status[r] = "verification_needed"
     /\ sentToday < DailyLimit
+    /\ verifSent[r] < MaxVerifReplies
     /\ status' = [status EXCEPT ![r] = "in_progress"]
+    /\ verifSent' = [verifSent EXCEPT ![r] = @ + 1]
+    /\ sentCount' = [sentCount EXCEPT ![r] = @ + 1]
     /\ sentToday' = sentToday + 1
-    /\ UNCHANGED <<attempts, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 (* IMAP server resets folder UIDVALIDITY; cursor resets to 0 for the new epoch. *)
 UidValidityReset ==
     /\ cursorUidValidity < MaxUidValidity
     /\ cursorUidValidity' = cursorUidValidity + 1
     /\ cursorUid' = 0
-    /\ UNCHANGED <<status, attempts, sentToday, sentCount, seenUids, replyAppliedCount>>
+    /\ UNCHANGED <<status, attempts, verifSent, sentToday, sentCount, seenUids, replyAppliedCount>>
 
 (* Atomic record_received_reply: duplicate (uidvalidity, uid) keys are ignored. *)
 IngestImapReply(r, uid, suggested) ==
@@ -128,38 +135,38 @@ IngestImapReply(r, uid, suggested) ==
     IN
         /\ cursorUid' = Max(cursorUid, uid)
         /\ IF key \in seenUids
-           THEN UNCHANGED <<status, attempts, sentToday, sentCount, seenUids, cursorUidValidity, replyAppliedCount>>
+           THEN UNCHANGED <<status, attempts, verifSent, sentToday, sentCount, seenUids, cursorUidValidity, replyAppliedCount>>
            ELSE /\ seenUids' = seenUids \cup {key}
                 /\ IF status[r] # suggested /\ CanTransition(status[r], suggested)
                    THEN /\ status' = [status EXCEPT ![r] = suggested]
                         /\ replyAppliedCount' = [replyAppliedCount EXCEPT ![key] = @ + 1]
                    ELSE UNCHANGED <<status, replyAppliedCount>>
-                /\ UNCHANGED <<attempts, sentToday, sentCount, cursorUidValidity>>
+                /\ UNCHANGED <<attempts, verifSent, sentToday, sentCount, cursorUidValidity>>
 
 MarkOverdue(r) ==
     /\ status[r] \in {"sent", "verification_needed", "in_progress"}
     /\ status' = [status EXCEPT ![r] = "overdue"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, verifSent, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 MarkNonCompliant(r) ==
     /\ status[r] = "overdue"
     /\ status' = [status EXCEPT ![r] = "non_compliant"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, verifSent, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 ScheduleRecheck(r) ==
     /\ status[r] \in {"removed", "no_record"}
     /\ status' = [status EXCEPT ![r] = "recheck_due"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, verifSent, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Requeue(r) ==
     /\ status[r] \in {"recheck_due", "bounced", "jurisdiction_restricted"}
     /\ status' = [status EXCEPT ![r] = "queued"]
-    /\ UNCHANGED <<attempts, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<attempts, verifSent, sentToday, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 DayRollover ==
     /\ sentToday > 0
     /\ sentToday' = 0
-    /\ UNCHANGED <<status, attempts, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
+    /\ UNCHANGED <<status, attempts, verifSent, sentCount, seenUids, cursorUid, cursorUidValidity, replyAppliedCount>>
 
 Next ==
     \/ DayRollover
@@ -179,8 +186,11 @@ Spec == Init /\ [][Next]_vars
 (* Safety Invariants *)
 DailyCapNeverExceeded == sentToday <= DailyLimit
 
-AttemptsMatchSentArchive ==
-    \A r \in Requests : attempts[r] = sentCount[r]
+ArchiveMatchesDispatches ==
+    \A r \in Requests : sentCount[r] = attempts[r] + verifSent[r]
+
+VerificationRequiresPriorSend ==
+    \A r \in Requests : verifSent[r] > 0 => attempts[r] >= 1
 
 NonQueuedRequiresPriorSend ==
     \A r \in Requests : status[r] # "queued" => attempts[r] >= 1
