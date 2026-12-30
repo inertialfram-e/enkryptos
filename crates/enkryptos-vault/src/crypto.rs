@@ -29,8 +29,17 @@ pub fn salt_path_for(vault_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Generate a fresh 32-byte cryptographically random salt and persist it with restrictive permissions.
-pub fn create_salt_file(vault_path: &Path) -> Result<[u8; SALT_LEN], CryptoError> {
+/// Generate a fresh 32-byte cryptographically random salt.
+pub fn generate_salt() -> [u8; SALT_LEN] {
+    let mut salt = [0u8; SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    salt
+}
+
+/// Atomically persist a 32-byte salt file with restrictive `0600` permissions (write tmp + fsync + rename).
+pub fn write_salt_file_atomic(vault_path: &Path, salt: &[u8; SALT_LEN]) -> Result<(), CryptoError> {
+    use std::io::Write;
+
     let path = salt_path_for(vault_path);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -41,21 +50,49 @@ pub fn create_salt_file(vault_path: &Path) -> Result<[u8; SALT_LEN], CryptoError
         }
     }
 
-    let mut salt = [0u8; SALT_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    fs::write(&path, salt).map_err(|source| CryptoError::SaltIo {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    {
+        let mut file = fs::File::create(&tmp_path).map_err(|source| CryptoError::SaltIo {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.write_all(salt).map_err(|source| CryptoError::SaltIo {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        file.sync_all().map_err(|source| CryptoError::SaltIo {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+
+    fs::rename(&tmp_path, &path).map_err(|source| CryptoError::SaltIo {
         path: path.clone(),
         source,
     })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        let _ = fs::set_permissions(&path, perms);
-    }
+    Ok(())
+}
 
+/// Generate a fresh 32-byte cryptographically random salt and persist it with restrictive permissions.
+pub fn create_salt_file(vault_path: &Path) -> Result<[u8; SALT_LEN], CryptoError> {
+    let salt = generate_salt();
+    write_salt_file_atomic(vault_path, &salt)?;
     Ok(salt)
+}
+
+/// Copy a vault's companion salt file atomically to a backup destination.
+pub fn copy_salt_file(src_vault: &Path, dest_vault: &Path) -> Result<(), CryptoError> {
+    let salt = read_salt_file(src_vault)?;
+    write_salt_file_atomic(dest_vault, &salt)
 }
 
 /// Read an existing 32-byte salt from disk.

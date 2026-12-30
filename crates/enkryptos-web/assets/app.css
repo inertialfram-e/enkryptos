@@ -508,6 +508,53 @@ textarea:user-invalid {
   border-color: var(--danger);
 }
 
+textarea {
+  min-block-size: 4.5rem;
+  resize: vertical;
+}
+
+input[type="file"] {
+  font: inherit;
+  font-size: 0.88rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+fieldset {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.9rem 1rem;
+  margin: 0 0 1rem;
+}
+
+legend {
+  font-weight: 700;
+  padding-inline: 0.35rem;
+  font-size: 0.92rem;
+}
+
+.field-help {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  max-inline-size: min(30rem, calc(100vw - 2rem));
+  padding: 1.25rem;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+}
+
+dialog::backdrop {
+  background: rgba(15, 20, 27, 0.55);
+}
+
 .checkbox-row {
   display: flex;
   align-items: center;

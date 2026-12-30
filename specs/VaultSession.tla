@@ -15,7 +15,8 @@ EXTENDS Integers
 
 CONSTANTS
     Workers,
-    Sessions
+    Sessions,
+    ThrottleThreshold
 
 VARIABLES
     vaultUnlocked,
@@ -24,11 +25,13 @@ VARIABLES
     revokedSessions,
     sessionCsrf,
     workerPc,
-    unauthorizedCount
+    unauthorizedCount,
+    failedUnlocks,
+    throttled
 
-vars == <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc, unauthorizedCount>>
+vars == <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc, unauthorizedCount, failedUnlocks, throttled>>
 
-WorkerStates == {"idle", "argon2_ok", "lock_auth_ok"}
+WorkerStates == {"idle", "argon2_pending", "lock_auth_ok"}
 CsrfStates == {"none", "valid"}
 GetFetchSites == {"same-origin", "cross-site-nav", "cross-site-subresource"}
 PostFetchSites == {"same-origin", "cross-site"}
@@ -41,6 +44,8 @@ TypeOK ==
     /\ sessionCsrf \in [Sessions -> CsrfStates]
     /\ workerPc \in [Workers -> WorkerStates]
     /\ unauthorizedCount \in Nat
+    /\ failedUnlocks \in 0..ThrottleThreshold
+    /\ throttled \in BOOLEAN
 
 Init ==
     /\ vaultUnlocked = FALSE
@@ -50,23 +55,43 @@ Init ==
     /\ sessionCsrf = [s \in Sessions |-> "none"]
     /\ workerPc = [w \in Workers |-> "idle"]
     /\ unauthorizedCount = 0
+    /\ failedUnlocks = 0
+    /\ throttled = FALSE
 
-(* Off-lock Argon2id verification on spawn_blocking. *)
+(* Off-lock Argon2id verification on spawn_blocking; blocked while throttled. *)
 StartUnlockAuth(w) ==
     /\ workerPc[w] = "idle"
-    /\ workerPc' = [workerPc EXCEPT ![w] = "argon2_ok"]
+    /\ ~throttled
+    /\ workerPc' = [workerPc EXCEPT ![w] = "argon2_pending"]
+    /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, unauthorizedCount, failedUnlocks, throttled>>
+
+(* Failed Argon2id check increments UnlockThrottle counter and triggers backoff at threshold. *)
+FailUnlockAuth(w) ==
+    /\ workerPc[w] = "argon2_pending"
+    /\ LET nextFailed == IF failedUnlocks < ThrottleThreshold THEN failedUnlocks + 1 ELSE ThrottleThreshold
+       IN /\ failedUnlocks' = nextFailed
+          /\ throttled' = (nextFailed >= ThrottleThreshold)
+    /\ workerPc' = [workerPc EXCEPT ![w] = "idle"]
     /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, unauthorizedCount>>
 
-(* Atomic critical section holding vault mutex while acquiring sessions write lock. *)
+(* Atomic critical section holding vault mutex while acquiring sessions write lock; resets throttle. *)
 CompleteUnlockAtomic(w, s) ==
-    /\ workerPc[w] = "argon2_ok"
+    /\ workerPc[w] = "argon2_pending"
     /\ s \in Sessions \ issuedSessions
     /\ vaultUnlocked' = TRUE
     /\ activeSessions' = activeSessions \cup {s}
     /\ issuedSessions' = issuedSessions \cup {s}
     /\ sessionCsrf' = [sessionCsrf EXCEPT ![s] = "valid"]
     /\ workerPc' = [workerPc EXCEPT ![w] = "idle"]
+    /\ failedUnlocks' = 0
+    /\ throttled' = FALSE
     /\ UNCHANGED <<revokedSessions, unauthorizedCount>>
+
+(* Exponential backoff window expires, allowing another unlock attempt. *)
+BackoffExpire ==
+    /\ throttled = TRUE
+    /\ throttled' = FALSE
+    /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc, unauthorizedCount, failedUnlocks>>
 
 StartLockAuth(w, s) ==
     /\ workerPc[w] = "idle"
@@ -74,7 +99,7 @@ StartLockAuth(w, s) ==
     /\ s \in activeSessions
     /\ sessionCsrf[s] = "valid"
     /\ workerPc' = [workerPc EXCEPT ![w] = "lock_auth_ok"]
-    /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, unauthorizedCount>>
+    /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, unauthorizedCount, failedUnlocks, throttled>>
 
 (* Atomic critical section holding vault mutex while clearing vault and all sessions. *)
 CompleteLockAtomic(w) ==
@@ -84,14 +109,14 @@ CompleteLockAtomic(w) ==
     /\ activeSessions' = {}
     /\ sessionCsrf' = [s \in Sessions |-> "none"]
     /\ workerPc' = [workerPc EXCEPT ![w] = "idle"]
-    /\ UNCHANGED <<issuedSessions, unauthorizedCount>>
+    /\ UNCHANGED <<issuedSessions, unauthorizedCount, failedUnlocks, throttled>>
 
 ExpireSession(s) ==
     /\ s \in activeSessions
     /\ activeSessions' = activeSessions \ {s}
     /\ revokedSessions' = revokedSessions \cup {s}
     /\ sessionCsrf' = [sessionCsrf EXCEPT ![s] = "none"]
-    /\ UNCHANGED <<vaultUnlocked, issuedSessions, workerPc, unauthorizedCount>>
+    /\ UNCHANGED <<vaultUnlocked, issuedSessions, workerPc, unauthorizedCount, failedUnlocks, throttled>>
 
 (* Fetch Metadata middleware + require_session on protected GET/HEAD routes. *)
 HandleProtectedGet(s, fetchSite) ==
@@ -101,7 +126,7 @@ HandleProtectedGet(s, fetchSite) ==
         violation == granted /\ (~vaultUnlocked \/ s \notin activeSessions \/ fetchSite = "cross-site-subresource")
     IN
         /\ unauthorizedCount' = IF violation THEN unauthorizedCount + 1 ELSE unauthorizedCount
-        /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc>>
+        /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc, failedUnlocks, throttled>>
 
 (* Fetch Metadata middleware + require_session + verify_csrf on protected POST routes. *)
 HandleProtectedPost(s, csrfValid, fetchSite) ==
@@ -113,11 +138,13 @@ HandleProtectedPost(s, csrfValid, fetchSite) ==
         violation == granted /\ (~vaultUnlocked \/ s \notin activeSessions \/ ~csrfValid \/ sessionCsrf[s] # "valid" \/ fetchSite = "cross-site")
     IN
         /\ unauthorizedCount' = IF violation THEN unauthorizedCount + 1 ELSE unauthorizedCount
-        /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc>>
+        /\ UNCHANGED <<vaultUnlocked, activeSessions, issuedSessions, revokedSessions, sessionCsrf, workerPc, failedUnlocks, throttled>>
 
 Next ==
+    \/ BackoffExpire
     \/ \E w \in Workers :
         \/ StartUnlockAuth(w)
+        \/ FailUnlockAuth(w)
         \/ CompleteLockAtomic(w)
         \/ \E s \in Sessions :
             \/ CompleteUnlockAtomic(w, s)
@@ -141,5 +168,8 @@ RevokedSessionsNeverActive ==
 
 ZeroUnauthorizedAccess ==
     unauthorizedCount = 0
+
+ThrottleConsistent ==
+    throttled => (failedUnlocks >= ThrottleThreshold)
 
 =============================================================================

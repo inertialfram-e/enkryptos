@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use enkryptos_core::{
-    Address, IncomingReply, Jurisdiction, MailboxConfig, PiiRedactor, Profile, ReplyClassifier,
-    RequestStatus, RuleBasedClassifier, Tier, federal_opt_out_checklist,
+    Address, AuthMechanism, IncomingReply, Jurisdiction, MailboxConfig, PiiRedactor, Profile,
+    ReplyClassifier, RequestStatus, RuleBasedClassifier, Tier, federal_opt_out_checklist,
 };
 use enkryptos_llm::{LlmConfig, OpenAiCompatibleClassifier};
 use enkryptos_mail::{
@@ -277,6 +277,21 @@ enum MessageAction {
 enum VaultAction {
     /// Create a new SQLCipher-encrypted vault protected by Argon2id.
     Init,
+    /// Create an online encrypted backup of the vault and its companion `.salt` file.
+    Backup {
+        /// Destination SQLCipher backup database path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Rotate the vault master passphrase and companion `.salt` atomically via SQLCipher `PRAGMA rekey`.
+    Rekey {
+        /// Optional new passphrase (avoid on shared hosts; prefer prompt or `--new-passphrase-file`).
+        #[arg(long, hide_env_values = true)]
+        new_passphrase: Option<String>,
+        /// Optional file containing the new passphrase.
+        #[arg(long)]
+        new_passphrase_file: Option<PathBuf>,
+    },
     /// Show recent audit events recorded in the vault.
     Audit {
         #[arg(long, default_value_t = 20)]
@@ -320,6 +335,11 @@ enum ProfileAction {
         #[arg(long)]
         mailbox_id: Uuid,
     },
+    /// Delete a family profile and its cascaded requests, sent receipts, and checklist items.
+    Delete {
+        #[arg(long)]
+        id: Uuid,
+    },
     /// List stored family profiles (minimal summary; full PII stays in vault).
     List,
 }
@@ -338,6 +358,32 @@ enum MailboxAction {
         /// Conservative daily cap to protect Gmail sender reputation (1..=100).
         #[arg(long, default_value_t = 20)]
         daily_limit: u16,
+    },
+    /// Update an existing mailbox configuration and optionally rotate its App Password.
+    Update {
+        #[arg(long)]
+        id: Uuid,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        email: Option<String>,
+        /// Daily send limit (clamped to 1..=100).
+        #[arg(long)]
+        daily_limit: Option<u16>,
+        /// Enable or disable Gmail plus-addressing in Reply-To.
+        #[arg(long)]
+        plus_addressing: Option<bool>,
+        /// Prompt interactively for a new Gmail App Password (unless `--app-password` is given).
+        #[arg(long, default_value_t = false)]
+        rotate_password: bool,
+        /// Replacement Gmail App Password.
+        #[arg(long, hide_env_values = true)]
+        app_password: Option<String>,
+    },
+    /// Delete a configured mailbox and clear any profile default pointing to it.
+    Delete {
+        #[arg(long)]
+        id: Uuid,
     },
     /// List configured mailboxes (secrets redacted).
     List,
@@ -483,6 +529,54 @@ async fn main() -> Result<()> {
                 let _vault = Vault::init(&cli.vault, &pass)?;
                 println!("Initialized encrypted SQLCipher vault at {}", cli.vault.display());
             }
+            VaultAction::Backup { out } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
+                vault.backup_to(&out)?;
+                println!(
+                    "Created encrypted vault backup at {} (keep companion {}.salt with it).",
+                    out.display(),
+                    out.display()
+                );
+            }
+            VaultAction::Rekey {
+                new_passphrase,
+                new_passphrase_file,
+            } => {
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
+                let new_pass = if let Some(p) = new_passphrase {
+                    if p.is_empty() {
+                        bail!("new passphrase cannot be empty");
+                    }
+                    Zeroizing::new(p)
+                } else if let Some(path) = new_passphrase_file {
+                    let raw = Zeroizing::new(
+                        std::fs::read_to_string(&path).with_context(|| {
+                            format!("failed to read new passphrase file {}", path.display())
+                        })?,
+                    );
+                    let trimmed = raw.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        bail!("new passphrase file {} is empty", path.display());
+                    }
+                    Zeroizing::new(trimmed.to_string())
+                } else {
+                    let first = Zeroizing::new(rpassword::prompt_password("New vault passphrase: ")?);
+                    if first.is_empty() {
+                        bail!("new passphrase cannot be empty");
+                    }
+                    let second =
+                        Zeroizing::new(rpassword::prompt_password("Confirm new passphrase: ")?);
+                    if *first != *second {
+                        bail!("new passphrases do not match");
+                    }
+                    first
+                };
+                vault.rekey(&new_pass)?;
+                println!(
+                    "Rotated master passphrase and companion .salt atomically for {}.",
+                    cli.vault.display()
+                );
+            }
             VaultAction::Audit { limit } => {
                 let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 for ev in vault.recent_audit_events(limit)? {
@@ -556,6 +650,13 @@ async fn main() -> Result<()> {
                     mailbox_id, updated.id, updated.full_name
                 );
             }
+            ProfileAction::Delete { id } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
+                if !vault.delete_profile(id)? {
+                    bail!("profile {id} not found");
+                }
+                println!("Deleted profile {id}.");
+            }
             ProfileAction::List => {
                 let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
                 let profiles = vault.list_profiles()?;
@@ -602,6 +703,78 @@ async fn main() -> Result<()> {
                     "Saved encrypted Gmail mailbox {} (`{}`) with daily cap {}",
                     mailbox.id, mailbox.label, mailbox.daily_send_limit
                 );
+            }
+            MailboxAction::Update {
+                id,
+                label,
+                email,
+                daily_limit,
+                plus_addressing,
+                rotate_password,
+                app_password,
+            } => {
+                let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
+                let Some(mut mb) = vault.get_mailbox(id)? else {
+                    bail!("mailbox {id} not found");
+                };
+                if let Some(l) = label {
+                    let trimmed = l.trim();
+                    if trimmed.is_empty() {
+                        bail!("mailbox label cannot be empty");
+                    }
+                    mb.label = trimmed.to_string();
+                }
+                if let Some(e) = email {
+                    let trimmed = e.trim();
+                    if trimmed.is_empty() {
+                        bail!("mailbox email cannot be empty");
+                    }
+                    mb.email_address = trimmed.to_string();
+                }
+                if let Some(cap) = daily_limit {
+                    mb.daily_send_limit = cap.clamp(1, 100);
+                }
+                if let Some(plus) = plus_addressing {
+                    mb.use_plus_addressing = plus;
+                }
+                let new_secret = match app_password {
+                    Some(s) => {
+                        let z = Zeroizing::new(s.trim().to_string());
+                        if z.is_empty() {
+                            bail!("app password cannot be empty");
+                        }
+                        Some(z)
+                    }
+                    None if rotate_password => {
+                        let z = Zeroizing::new(
+                            rpassword::prompt_password("New Gmail App Password: ")?
+                                .trim()
+                                .to_string(),
+                        );
+                        if z.is_empty() {
+                            bail!("app password cannot be empty");
+                        }
+                        Some(z)
+                    }
+                    None => None,
+                };
+                if let Some(secret) = new_secret {
+                    mb.auth = AuthMechanism::AppPassword {
+                        secret: secret.as_str().to_string(),
+                    };
+                }
+                vault.upsert_mailbox(&mb)?;
+                println!(
+                    "Updated mailbox {} (`{}`) | {} | cap={}/day | plus_addressing={}",
+                    mb.id, mb.label, mb.email_address, mb.daily_send_limit, mb.use_plus_addressing
+                );
+            }
+            MailboxAction::Delete { id } => {
+                let mut vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;
+                if !vault.delete_mailbox(id)? {
+                    bail!("mailbox {id} not found");
+                }
+                println!("Deleted mailbox {id}.");
             }
             MailboxAction::List => {
                 let vault = open_vault(&cli.vault, cli.passphrase.as_deref(), cli.passphrase_file.as_deref())?;

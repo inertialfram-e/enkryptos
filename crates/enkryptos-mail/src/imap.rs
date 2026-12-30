@@ -459,7 +459,7 @@ impl ReplySyncEngine {
             if raw_msg.uid > max_uid {
                 max_uid = raw_msg.uid;
             }
-            if vault.has_received_reply_uid(mailbox.id, raw_msg.uid)? {
+            if vault.has_received_reply_uid(mailbox.id, batch.uidvalidity, raw_msg.uid)? {
                 report.skipped_already_seen += 1;
                 continue;
             }
@@ -508,6 +508,7 @@ impl ReplySyncEngine {
             let stored = ReceivedReply {
                 id: Uuid::new_v4(),
                 mailbox_id: mailbox.id,
+                uidvalidity: batch.uidvalidity,
                 imap_uid: raw_msg.uid,
                 message_id: parsed.message_id,
                 in_reply_to: parsed.in_reply_to,

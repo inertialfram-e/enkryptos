@@ -2,7 +2,7 @@
 
 A **local-first, self-hosted, family-ready data-broker removal tool** written in Rust — built to own your personal privacy pipeline without paying recurring SaaS subscriptions or handing family PII to a third-party vendor.
 
-> **Status:** Milestone 5 (Encrypted Vault v4 with Lifecycle Maintenance & Re-Checks, Family Profiles, Broker Registry + CA CPPA Importer, MiniJinja Templates, Rate-Limited Gmail SMTP + Overdue Follow-Ups, Gmail IMAP Poller + Optional Local LLM Fallback, Embedded Axum Dashboard with Integrated Background Scheduler, Headless Daemon + `systemd-creds`, Proxmox LXC Installer, TLA+ & Lean 4 Formal Verification, and GitHub Actions CI).
+> **Status:** Milestone 5 + Day-2 Operations (Encrypted **Vault v5** with `UIDVALIDITY`-aware IMAP tracking, online `vault backup` & `vault rekey`, Family Profiles, Broker Registry + CA CPPA CSV Importer, MiniJinja Templates, Rate-Limited Gmail SMTP + Overdue Follow-Ups, Gmail IMAP Poller + Optional Local LLM Fallback, Embedded Axum Dashboard with full profile/mailbox CRUD, CA CPPA CSV upload, manual maintenance, verification reply preview/send, `.eml` receipt viewer, and unlock backoff throttling, Headless Daemon + `systemd-creds`, Proxmox LXC Installer, TLA+ & Lean 4 Formal Verification, and GitHub Actions CI).
 
 ---
 
@@ -34,7 +34,7 @@ enkryptos/
 ├── CONTRIBUTING.md               # Contribution, broker YAML, and verification guide
 └── crates/
     ├── enkryptos-core/           # Domain models, state machine, ReplyClassifier & PII redactor
-    ├── enkryptos-vault/          # SQLCipher vault v4 + Argon2id KDF + EML archive + maintenance
+    ├── enkryptos-vault/          # SQLCipher vault v5 + Argon2id KDF + backup/rekey + EML archive + maintenance
     ├── enkryptos-registry/       # YAML loader, validator, CA CPPA CSV importer
     ├── enkryptos-templates/      # MiniJinja jurisdiction templates + strict PII minimization
     ├── enkryptos-llm/            # Optional OpenAI-compatible / Ollama fallback classifier
@@ -60,6 +60,12 @@ cargo run -p enkryptos-cli -- serve --vault ./vault/enkryptos.db --bind 127.0.0.
 # Initialize an encrypted vault via CLI
 cargo run -p enkryptos-cli -- vault init --vault ./vault/enkryptos.db
 
+# Create an online encrypted backup (copies companion .salt automatically)
+cargo run -p enkryptos-cli -- vault backup --vault ./vault/enkryptos.db --out ./backups/enkryptos-backup.db
+
+# Rotate the vault master passphrase and .salt atomically
+cargo run -p enkryptos-cli -- vault rekey --vault ./vault/enkryptos.db
+
 # Import starter Tier 1 & Tier 2 brokers into the vault
 cargo run -p enkryptos-cli -- registry import-dir --vault ./vault/enkryptos.db --dir ./brokers/starter
 
@@ -72,11 +78,21 @@ cargo run -p enkryptos-cli -- profile add \
   --state NY \
   --postal-code 10001
 
+# Delete a profile (cascades requests, receipts, and checklist entries)
+cargo run -p enkryptos-cli -- profile delete --vault ./vault/enkryptos.db --id <PROFILE_UUID>
+
 # Add a Gmail account (App Password stored encrypted in SQLCipher)
 cargo run -p enkryptos-cli -- mailbox add-gmail \
   --vault ./vault/enkryptos.db \
   --email "jane.privacy@gmail.com" \
   --daily-limit 20
+
+# Update mailbox settings or rotate its Gmail App Password interactively
+cargo run -p enkryptos-cli -- mailbox update \
+  --vault ./vault/enkryptos.db \
+  --id <MAILBOX_UUID> \
+  --daily-limit 15 \
+  --rotate-password
 
 # Queue Tier 2 minimal-PII email requests for your profile
 cargo run -p enkryptos-cli -- request queue --vault ./vault/enkryptos.db --tier 2
@@ -127,8 +143,8 @@ sudo ./deploy/install-lxc.sh
 Critical concurrency, lifecycle, PII-minimization, and URL-sanitization invariants are formally checked alongside the Rust workspace (configured via [`.formal-verify.json`](.formal-verify.json)):
 
 - **TLA+ (`specs/`):**
-  - `specs/RequestLifecycle.tla` / `.cfg` — Request state-machine edges, Gmail 24h daily cap (`DailyCapNeverExceeded`), archive-count agreement (`AttemptsMatchSentArchive`), idempotent IMAP UID ingestion (`ImapUidAppliedAtMostOnce`), and cursor monotonicity.
-  - `specs/VaultSession.tla` / `.cfg` — Concurrent HTTP unlock/lock atomicity (`VaultLockedImpliesNoSessions`), active-session CSRF validity, revocation finality, and Fetch Metadata + auth enforcement (`ZeroUnauthorizedAccess`).
+  - `specs/RequestLifecycle.tla` / `.cfg` — Request state-machine edges, Gmail 24h daily cap (`DailyCapNeverExceeded`), exact sent-archive accounting (`ArchiveMatchesDispatches`), verification-stage replies (`VerificationNeeded -> InProgress`, `VerificationRequiresPriorSend`), idempotent `(uidvalidity, imap_uid)` ingestion across `UIDVALIDITY` resets (`ImapUidAppliedAtMostOnce`), and cursor coverage.
+  - `specs/VaultSession.tla` / `.cfg` — Concurrent HTTP unlock/lock atomicity (`VaultLockedImpliesNoSessions`), active-session CSRF validity, revocation finality, `UnlockThrottle` backoff consistency (`ThrottleConsistent`), and Fetch Metadata + auth enforcement (`ZeroUnauthorizedAccess`).
 - **Lean 4 (`proofs/`):**
   - `proofs/EnkryptosProofs/PiiMinimization.lean` — Verification-only fields never leak at `initial` disclosure; NY adults select `us_universal` and never claim CA/EU/UK/minor statutes.
   - `proofs/EnkryptosProofs/RequestStateMachine.lean` — Reflexivity, `queued` only exits to `sent`, `non_compliant` is absorbing, and `removed -> recheck_due -> queued` cycle.

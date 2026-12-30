@@ -5,21 +5,22 @@ use crate::security::{
 use crate::{AppState, Session};
 use axum::{
     Json,
-    extract::{Form, Path, Query, State},
+    extract::{Form, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use chrono::{Duration, Utc};
 use enkryptos_core::{
-    Address, Broker, BrokerChannel, Jurisdiction, MailboxConfig, PiiField, Profile,
+    Address, AuthMechanism, Broker, BrokerChannel, Jurisdiction, MailboxConfig, PiiField, Profile,
     ReplyClassifier, RequestStatus, Tier, VerificationMethod, federal_opt_out_checklist,
 };
 use enkryptos_llm::OpenAiCompatibleClassifier;
 use enkryptos_mail::{
     DispatchEngine, DispatchItemOutcome, DispatchOptions, PollOptions, ReplySyncEngine,
 };
-use enkryptos_registry::load_brokers_from_dir;
-use enkryptos_vault::Vault;
+use enkryptos_registry::{import_ca_cppa_csv_str, load_brokers_from_dir};
+use enkryptos_templates::DisclosureStage;
+use enkryptos_vault::{MaintenancePolicy, Vault};
 use minijinja::context;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -188,6 +189,35 @@ pub async fn unlock_post(
     let vault_path = state.config.vault_path.clone();
     let needs_init = !vault_path.exists();
 
+    if let Some(retry_secs) = state
+        .unlock_throttle
+        .lock()
+        .await
+        .check(tokio::time::Instant::now())
+    {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            render_html_body(
+                &state,
+                "unlock.html",
+                context! {
+                    show_nav => false,
+                    active_nav => "",
+                    csrf_token => "",
+                    needs_init => needs_init,
+                    vault_path => vault_path.display().to_string(),
+                    notice => Option::<String>::None,
+                    error => Some(format!("Too many failed unlock attempts. Try again in {retry_secs}s.")),
+                },
+            ),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&retry_secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        return resp;
+    }
+
     if passphrase.len() < 8 {
         return (
             StatusCode::BAD_REQUEST,
@@ -241,8 +271,16 @@ pub async fn unlock_post(
     .await;
 
     let opened_vault = match open_res {
-        Ok(Ok(v)) => v,
+        Ok(Ok(v)) => {
+            state.unlock_throttle.lock().await.reset();
+            v
+        }
         Ok(Err(err)) => {
+            state
+                .unlock_throttle
+                .lock()
+                .await
+                .record_failure(tokio::time::Instant::now());
             tracing::warn!(error = %err, "vault unlock/init rejected");
             return (
                 StatusCode::UNAUTHORIZED,
@@ -743,6 +781,7 @@ struct ReplyCardView {
     summary: String,
     safe_links: Vec<String>,
     body_text: String,
+    is_verification_needed: bool,
 }
 
 pub async fn inbox_page(
@@ -760,14 +799,21 @@ pub async fn inbox_page(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let replies = {
+    let (replies, req_statuses) = {
         let guard = state.vault.lock().await;
         let Some(vault) = guard.as_ref() else {
             return Redirect::to("/unlock").into_response();
         };
-        vault
+        let replies = vault
             .list_received_replies(selected_clf, 100)
+            .unwrap_or_default();
+        let req_statuses: HashMap<String, RequestStatus> = vault
+            .list_requests(None, None)
             .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.reference_code, r.status))
+            .collect();
+        (replies, req_statuses)
     };
 
     let views: Vec<ReplyCardView> = replies
@@ -778,6 +824,12 @@ pub async fn inbox_page(
                 .iter()
                 .filter_map(|u| safe_http_url(u).map(str::to_string))
                 .collect();
+            let is_verification_needed = r
+                .matched_reference_code
+                .as_deref()
+                .and_then(|rc| req_statuses.get(rc))
+                .map(|st| *st == RequestStatus::VerificationNeeded)
+                .unwrap_or(false);
             ReplyCardView {
                 from_address: r.from_address,
                 subject: r.subject,
@@ -790,6 +842,7 @@ pub async fn inbox_page(
                 summary: r.summary,
                 safe_links,
                 body_text: r.body_text,
+                is_verification_needed,
             }
         })
         .collect();
@@ -1175,6 +1228,7 @@ pub async fn checklist_toggle_post(
 
 #[derive(Serialize)]
 struct SentMessageView {
+    id: String,
     sent_at: String,
     broker_id: String,
     recipient_email: String,
@@ -1209,6 +1263,7 @@ pub async fn audit_page(State(state): State<AppState>, headers: HeaderMap) -> Re
     let msg_views: Vec<SentMessageView> = messages
         .into_iter()
         .map(|m| SentMessageView {
+            id: m.id.to_string(),
             sent_at: m.sent_at.format("%Y-%m-%d %H:%M").to_string(),
             broker_id: m.broker_id,
             recipient_email: m.recipient_email,
@@ -1496,6 +1551,7 @@ pub struct DispatchActionForm {
     csrf_token: String,
     profile_id: Uuid,
     limit: Option<usize>,
+    include_followups: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1524,10 +1580,15 @@ pub async fn dispatch_dry_run_post(
     }
 
     let limit = form.limit.unwrap_or(10).clamp(1, 20);
+    let include_overdue_followups = matches!(
+        form.include_followups.as_deref(),
+        Some("true" | "on" | "1")
+    );
     let engine = DispatchEngine::dry_run();
     let opts = DispatchOptions {
         dry_run: true,
         max_batch: limit,
+        include_overdue_followups,
         ..Default::default()
     };
 
@@ -1629,6 +1690,7 @@ pub async fn dispatch_dry_run_post(
             preview_count => report.preview_count(),
             web_only_count => report.skipped_web_only_count(),
             cap_deferred_count => report.skipped_cap_count(),
+            verify_send_ref => Option::<String>::None,
             items => items,
         },
     )
@@ -1647,10 +1709,15 @@ pub async fn dispatch_live_post(
     }
 
     let limit = form.limit.unwrap_or(5).clamp(1, 20);
+    let include_overdue_followups = matches!(
+        form.include_followups.as_deref(),
+        Some("true" | "on" | "1")
+    );
     let engine = DispatchEngine::live_gmail();
     let opts = DispatchOptions {
         dry_run: false,
         max_batch: limit,
+        include_overdue_followups,
         ..Default::default()
     };
 
@@ -1754,3 +1821,771 @@ pub async fn poll_gmail_post(
         None,
     )
 }
+
+pub async fn maintain_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let result = {
+        let mut guard = state.vault.lock().await;
+        let Some(vault) = guard.as_mut() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        vault.run_lifecycle_maintenance(Utc::now(), &MaintenancePolicy::default())
+    };
+
+    match result {
+        Ok(report) => redirect_with_flash(
+            "/",
+            Some(&format!(
+                "Maintenance complete: overdue={}, non_compliant={}, recheck_due={}, requeued={}, due_followups={}, due_queued={}.",
+                report.marked_overdue.len(),
+                report.marked_non_compliant.len(),
+                report.marked_recheck_due.len(),
+                report.requeued_from_recheck.len(),
+                report.due_followups,
+                report.due_queued
+            )),
+            None,
+        ),
+        Err(err) => redirect_with_flash("/", None, Some(&format!("Maintenance failed: {err}"))),
+    }
+}
+
+pub async fn import_ca_csv_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+
+    let mut csrf_token = String::new();
+    let mut csv_bytes: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        match field.name() {
+            Some("csrf_token") => {
+                if let Ok(text) = field.text().await {
+                    csrf_token = text;
+                }
+            }
+            Some("csv_file") => match field.bytes().await {
+                Ok(data) if data.len() <= 2 * 1024 * 1024 => {
+                    csv_bytes = Some(data.to_vec());
+                }
+                Ok(_) => {
+                    return redirect_with_flash(
+                        "/",
+                        None,
+                        Some("CSV upload exceeds 2 MiB limit."),
+                    );
+                }
+                Err(err) => {
+                    return redirect_with_flash(
+                        "/",
+                        None,
+                        Some(&format!("Failed reading uploaded CSV: {err}")),
+                    );
+                }
+            },
+            _ => {}
+        }
+    }
+
+    if !verify_csrf(&session, &csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let Some(bytes) = csv_bytes.filter(|b| !b.is_empty()) else {
+        return redirect_with_flash("/", None, Some("Please select a non-empty CSV file."));
+    };
+    let csv_text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return redirect_with_flash("/", None, Some("Uploaded CSV file must be valid UTF-8."));
+        }
+    };
+
+    let brokers = match import_ca_cppa_csv_str(&csv_text) {
+        Ok(list) => list,
+        Err(err) => {
+            return redirect_with_flash("/", None, Some(&format!("Invalid CA CPPA CSV: {err}")));
+        }
+    };
+    if brokers.is_empty() {
+        return redirect_with_flash(
+            "/",
+            None,
+            Some("No valid broker entries found in the uploaded CSV."),
+        );
+    }
+
+    let result = {
+        let mut guard = state.vault.lock().await;
+        let Some(vault) = guard.as_mut() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        vault.upsert_brokers(&brokers)
+    };
+
+    match result {
+        Ok(count) => redirect_with_flash(
+            "/",
+            Some(&format!("Imported {count} broker(s) from CA CPPA CSV.")),
+            None,
+        ),
+        Err(err) => redirect_with_flash("/", None, Some(&format!("CSV import failed: {err}"))),
+    }
+}
+
+fn parse_list_field(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub async fn profile_edit_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<Uuid>,
+    Query(query): Query<FlashQuery>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+
+    let (profile, mailboxes) = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        let Some(profile) = vault.get_profile(profile_id).ok().flatten() else {
+            return redirect_with_flash("/", None, Some("Profile not found."));
+        };
+        let mailboxes = vault.list_mailboxes().unwrap_or_default();
+        (profile, mailboxes)
+    };
+
+    let current_addr = profile
+        .addresses
+        .iter()
+        .find(|a| a.is_current)
+        .or_else(|| profile.addresses.first());
+    let prev_addrs_text = profile
+        .addresses
+        .iter()
+        .filter(|a| !a.is_current)
+        .map(|a| {
+            format!(
+                "{} | {} | {} | {}",
+                a.street.as_deref().unwrap_or(""),
+                a.city,
+                a.state,
+                a.postal_code
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    #[derive(Serialize)]
+    struct MailboxOption {
+        id: String,
+        label: String,
+    }
+    let mb_options: Vec<MailboxOption> = mailboxes
+        .into_iter()
+        .map(|m| MailboxOption {
+            id: m.id.to_string(),
+            label: m.label.clone(),
+        })
+        .collect();
+
+    render_html(
+        &state,
+        "profile_edit.html",
+        context! {
+            show_nav => true,
+            active_nav => "dashboard",
+            csrf_token => session.csrf_token,
+            notice => query.notice,
+            error => query.error,
+            profile_id => profile.id.to_string(),
+            full_name => profile.full_name,
+            emails_text => profile.emails.join("\n"),
+            phones_text => profile.phones.join("\n"),
+            aliases_text => profile.aliases.join("\n"),
+            street => current_addr.and_then(|a| a.street.clone()).unwrap_or_default(),
+            city => current_addr.map(|a| a.city.clone()).unwrap_or_default(),
+            state => current_addr.map(|a| a.state.clone()).unwrap_or_default(),
+            postal_code => current_addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
+            previous_addresses => prev_addrs_text,
+            jurisdiction => profile.jurisdiction.to_string(),
+            is_minor => profile.is_minor,
+            default_mailbox_id => profile.default_mailbox_id.map(|u| u.to_string()).unwrap_or_default(),
+            mailboxes => mb_options,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub struct UpdateProfileForm {
+    csrf_token: String,
+    full_name: String,
+    emails: String,
+    phones: Option<String>,
+    aliases: Option<String>,
+    street: Option<String>,
+    city: String,
+    state: String,
+    postal_code: String,
+    previous_addresses: Option<String>,
+    jurisdiction: String,
+    is_minor: Option<String>,
+    default_mailbox_id: Option<String>,
+}
+
+pub async fn profile_update_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<Uuid>,
+    Form(form): Form<UpdateProfileForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let name = form.full_name.trim().to_string();
+    let emails = parse_list_field(&form.emails);
+    if name.is_empty() || emails.is_empty() {
+        return redirect_with_flash(
+            &format!("/profiles/{profile_id}/edit"),
+            None,
+            Some("Full name and at least one email are required."),
+        );
+    }
+
+    let mut addresses = vec![Address {
+        street: form
+            .street
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        city: form.city.trim().to_string(),
+        state: form.state.trim().to_ascii_uppercase(),
+        postal_code: form.postal_code.trim().to_string(),
+        country: "US".into(),
+        is_current: true,
+    }];
+
+    if let Some(prev_raw) = form.previous_addresses {
+        for line in prev_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+            if parts.len() >= 4 {
+                addresses.push(Address {
+                    street: if parts[0].is_empty() {
+                        None
+                    } else {
+                        Some(parts[0].to_string())
+                    },
+                    city: parts[1].to_string(),
+                    state: parts[2].to_ascii_uppercase(),
+                    postal_code: parts[3].to_string(),
+                    country: "US".into(),
+                    is_current: false,
+                });
+            }
+        }
+    }
+
+    let default_mailbox_id = form
+        .default_mailbox_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let is_minor = matches!(form.is_minor.as_deref(), Some("true" | "on" | "1"));
+
+    let result = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        let Some(mut profile) = vault.get_profile(profile_id).ok().flatten() else {
+            return redirect_with_flash("/", None, Some("Profile not found."));
+        };
+        profile.full_name = name.clone();
+        profile.emails = emails;
+        profile.phones = form
+            .phones
+            .as_deref()
+            .map(parse_list_field)
+            .unwrap_or_default();
+        profile.aliases = form
+            .aliases
+            .as_deref()
+            .map(parse_list_field)
+            .unwrap_or_default();
+        profile.addresses = addresses;
+        profile.jurisdiction = Jurisdiction::from_code(&form.jurisdiction);
+        profile.is_minor = is_minor;
+        profile.default_mailbox_id = default_mailbox_id;
+        profile.updated_at = Utc::now();
+        vault.upsert_profile(&profile)
+    };
+
+    match result {
+        Ok(()) => redirect_with_flash("/", Some(&format!("Updated profile for {name}.")), None),
+        Err(err) => redirect_with_flash(
+            &format!("/profiles/{profile_id}/edit"),
+            None,
+            Some(&format!("Update failed: {err}")),
+        ),
+    }
+}
+
+pub async fn profile_delete_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(profile_id): Path<Uuid>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let result = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        vault.delete_profile(profile_id)
+    };
+
+    match result {
+        Ok(true) => redirect_with_flash("/", Some("Profile deleted."), None),
+        Ok(false) => redirect_with_flash("/", None, Some("Profile not found.")),
+        Err(err) => redirect_with_flash("/", None, Some(&format!("Delete failed: {err}"))),
+    }
+}
+
+pub async fn mailbox_edit_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(mailbox_id): Path<Uuid>,
+    Query(query): Query<FlashQuery>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+
+    let mailbox = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        let Some(mb) = vault.get_mailbox(mailbox_id).ok().flatten() else {
+            return redirect_with_flash("/", None, Some("Mailbox not found."));
+        };
+        mb
+    };
+
+    render_html(
+        &state,
+        "mailbox_edit.html",
+        context! {
+            show_nav => true,
+            active_nav => "dashboard",
+            csrf_token => session.csrf_token,
+            notice => query.notice,
+            error => query.error,
+            mailbox_id => mailbox.id.to_string(),
+            label => mailbox.label,
+            email_address => mailbox.email_address,
+            daily_send_limit => mailbox.daily_send_limit,
+            use_plus_addressing => mailbox.use_plus_addressing,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub struct UpdateMailboxForm {
+    csrf_token: String,
+    label: String,
+    email: String,
+    daily_limit: Option<u16>,
+    use_plus_addressing: Option<String>,
+    app_password: Option<String>,
+}
+
+pub async fn mailbox_update_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(mailbox_id): Path<Uuid>,
+    Form(form): Form<UpdateMailboxForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let label = form.label.trim().to_string();
+    let email = form.email.trim().to_string();
+    if label.is_empty() || email.is_empty() {
+        return redirect_with_flash(
+            &format!("/mailboxes/{mailbox_id}/edit"),
+            None,
+            Some("Label and email address are required."),
+        );
+    }
+
+    let new_secret = form
+        .app_password
+        .map(|s| Zeroizing::new(s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+
+    let result = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        let Some(mut mb) = vault.get_mailbox(mailbox_id).ok().flatten() else {
+            return redirect_with_flash("/", None, Some("Mailbox not found."));
+        };
+        mb.label = label.clone();
+        mb.email_address = email;
+        mb.daily_send_limit = form.daily_limit.unwrap_or(mb.daily_send_limit).clamp(1, 100);
+        mb.use_plus_addressing = matches!(
+            form.use_plus_addressing.as_deref(),
+            Some("true" | "on" | "1")
+        );
+        if let Some(secret) = new_secret {
+            mb.auth = AuthMechanism::AppPassword {
+                secret: secret.as_str().to_string(),
+            };
+        }
+        vault.upsert_mailbox(&mb)
+    };
+
+    match result {
+        Ok(()) => redirect_with_flash("/", Some(&format!("Updated mailbox `{label}`.")), None),
+        Err(err) => redirect_with_flash(
+            &format!("/mailboxes/{mailbox_id}/edit"),
+            None,
+            Some(&format!("Update failed: {err}")),
+        ),
+    }
+}
+
+pub async fn mailbox_delete_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(mailbox_id): Path<Uuid>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let result = {
+        let mut guard = state.vault.lock().await;
+        let Some(vault) = guard.as_mut() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        vault.delete_mailbox(mailbox_id)
+    };
+
+    match result {
+        Ok(true) => redirect_with_flash("/", Some("Mailbox deleted."), None),
+        Ok(false) => redirect_with_flash("/", None, Some("Mailbox not found.")),
+        Err(err) => redirect_with_flash("/", None, Some(&format!("Delete failed: {err}"))),
+    }
+}
+
+pub async fn request_verify_preview_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference_code): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let engine = DispatchEngine::dry_run();
+    let (outcome, mailbox_email, daily_limit, sent_before) = {
+        let mut guard = state.vault.lock().await;
+        let Some(vault) = guard.as_mut() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        let req_opt = vault.find_request_by_reference(&reference_code).ok().flatten();
+        let (mb_email, cap, sent_b) = req_opt
+            .and_then(|req| vault.get_profile(req.profile_id).ok().flatten())
+            .and_then(|prof| {
+                prof.default_mailbox_id
+                    .and_then(|mid| vault.get_mailbox(mid).ok().flatten())
+                    .or_else(|| vault.list_mailboxes().ok().and_then(|v| (v.len() == 1).then(|| v[0].clone())))
+            })
+            .map(|mb| {
+                let s = vault
+                    .count_sent_last_24h_for_mailbox(mb.id, Utc::now())
+                    .unwrap_or(0);
+                (mb.email_address.clone(), mb.daily_send_limit, s)
+            })
+            .unwrap_or_else(|| ("(unassigned)".into(), 0, 0));
+
+        match engine
+            .dispatch_single_request(
+                vault,
+                &reference_code,
+                None,
+                DisclosureStage::Verification,
+                true,
+            )
+            .await
+        {
+            Ok(out) => (out, mb_email, cap, sent_b),
+            Err(err) => {
+                return redirect_with_flash(
+                    "/requests",
+                    None,
+                    Some(&format!("Verification preview failed: {err}")),
+                );
+            }
+        }
+    };
+
+    let (item_view, preview_count, web_only_count, cap_deferred_count, can_send) = match outcome {
+        DispatchItemOutcome::DryRunPreview {
+            reference_code,
+            broker_id,
+            recipient_email,
+            reply_to,
+            subject,
+            template_key,
+            disclosed_fields,
+            body_text,
+            ..
+        } => (
+            DispatchPreviewItemView {
+                kind: "preview",
+                reference_code,
+                broker_id,
+                recipient_email,
+                reply_to,
+                subject,
+                template_key,
+                disclosed_fields: disclosed_fields.join(", "),
+                body_text,
+            },
+            1usize,
+            0usize,
+            0usize,
+            true,
+        ),
+        DispatchItemOutcome::SkippedWebFormOnly {
+            reference_code,
+            broker_id,
+            ..
+        } => (
+            DispatchPreviewItemView {
+                kind: "web_only",
+                reference_code,
+                broker_id,
+                recipient_email: String::new(),
+                reply_to: String::new(),
+                subject: String::new(),
+                template_key: String::new(),
+                disclosed_fields: String::new(),
+                body_text: String::new(),
+            },
+            0,
+            1,
+            0,
+            false,
+        ),
+        DispatchItemOutcome::SkippedDailyCapReached {
+            reference_code,
+            broker_id,
+        }
+        | DispatchItemOutcome::Sent {
+            reference_code,
+            broker_id,
+            ..
+        }
+        | DispatchItemOutcome::Failed {
+            reference_code,
+            broker_id,
+            ..
+        } => (
+            DispatchPreviewItemView {
+                kind: "cap_hit",
+                reference_code,
+                broker_id,
+                recipient_email: String::new(),
+                reply_to: String::new(),
+                subject: String::new(),
+                template_key: String::new(),
+                disclosed_fields: String::new(),
+                body_text: String::new(),
+            },
+            0,
+            0,
+            1,
+            false,
+        ),
+    };
+
+    render_html(
+        &state,
+        "dispatch_preview.html",
+        context! {
+            show_nav => true,
+            active_nav => "requests",
+            csrf_token => session.csrf_token,
+            notice => Option::<String>::None,
+            error => Option::<String>::None,
+            mailbox_email => mailbox_email,
+            daily_limit => daily_limit,
+            sent_before => sent_before,
+            preview_count => preview_count,
+            web_only_count => web_only_count,
+            cap_deferred_count => cap_deferred_count,
+            verify_send_ref => if can_send { Some(reference_code) } else { None },
+            items => vec![item_view],
+        },
+    )
+}
+
+pub async fn request_verify_send_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference_code): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+    if !verify_csrf(&session, &form.csrf_token) {
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let engine = DispatchEngine::live_gmail();
+    let result = {
+        let mut guard = state.vault.lock().await;
+        let Some(vault) = guard.as_mut() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        engine
+            .dispatch_single_request(
+                vault,
+                &reference_code,
+                None,
+                DisclosureStage::Verification,
+                false,
+            )
+            .await
+    };
+
+    match result {
+        Ok(DispatchItemOutcome::Sent { .. }) => redirect_with_flash(
+            "/requests",
+            Some(&format!("Verification reply sent for {reference_code}.")),
+            None,
+        ),
+        Ok(DispatchItemOutcome::SkippedDailyCapReached { .. }) => redirect_with_flash(
+            "/requests",
+            None,
+            Some("Daily Gmail send cap reached; try again after 24h window resets."),
+        ),
+        Ok(DispatchItemOutcome::SkippedWebFormOnly { .. }) => redirect_with_flash(
+            "/requests",
+            None,
+            Some("Broker only accepts web-form opt-outs."),
+        ),
+        Ok(DispatchItemOutcome::Failed { error, .. }) => redirect_with_flash(
+            "/requests",
+            None,
+            Some(&format!("Verification reply failed: {error}")),
+        ),
+        Ok(DispatchItemOutcome::DryRunPreview { .. }) => {
+            redirect_with_flash("/requests", Some("Preview generated."), None)
+        }
+        Err(err) => redirect_with_flash(
+            "/requests",
+            None,
+            Some(&format!("Verification send failed: {err}")),
+        ),
+    }
+}
+
+pub async fn message_detail_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(message_id): Path<Uuid>,
+) -> Response {
+    let Some(session) = require_session(&state, &headers).await else {
+        return Redirect::to("/unlock").into_response();
+    };
+
+    let msg = {
+        let guard = state.vault.lock().await;
+        let Some(vault) = guard.as_ref() else {
+            return Redirect::to("/unlock").into_response();
+        };
+        vault.get_sent_message(message_id).ok().flatten()
+    };
+
+    let Some(m) = msg else {
+        return (StatusCode::NOT_FOUND, "Archived message not found").into_response();
+    };
+
+    render_html(
+        &state,
+        "message_detail.html",
+        context! {
+            show_nav => true,
+            active_nav => "audit",
+            csrf_token => session.csrf_token,
+            notice => Option::<String>::None,
+            error => Option::<String>::None,
+            broker_id => m.broker_id,
+            recipient_email => m.recipient_email,
+            subject => m.subject,
+            template_key => m.template_key,
+            disclosure_stage => m.disclosure_stage,
+            message_id => m.message_id,
+            sent_at => m.sent_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            raw_eml => m.raw_eml,
+        },
+    )
+}
+

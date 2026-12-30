@@ -92,4 +92,20 @@
       if (target) copy(button, target);
     });
   }
+
+  if (!('commandForElement' in HTMLButtonElement.prototype)) {
+    document.addEventListener('click', (event) => {
+      if (event.defaultPrevented) return;
+      const button = event.target.closest('button[command="show-modal"], button[command="close"]');
+      if (!button) return;
+      const targetId = button.getAttribute('commandfor');
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (!(target instanceof HTMLDialogElement)) return;
+      if (button.getAttribute('command') === 'show-modal' && !target.open) {
+        target.showModal();
+      } else if (button.getAttribute('command') === 'close' && target.open) {
+        target.close();
+      }
+    });
+  }
 })();
